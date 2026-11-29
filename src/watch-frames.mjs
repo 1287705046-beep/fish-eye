@@ -30,6 +30,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import zlib from 'node:zlib';
 import { readTuning } from './tuning.mjs';
 
 /** 仓库根（scripts/ 就在它下面）。Node ≥22 才有 import.meta.dirname。 */
@@ -68,11 +69,19 @@ const th = Math.max(1, Math.min(120, Number(arg('th', TUNING.th)) || TUNING.th))
 const scanSec = Math.max(0.2, Math.min(3, Number(arg('scan', TUNING.scan)) || TUNING.scan)); // 扫描间隔
 const forceGapSec = Math.max(1, Math.min(120, Number(arg('force-gap', TUNING.forceGap)) || TUNING.forceGap)); // 兜底最长间隔
 const loudSpike = Math.max(1.1, Math.min(10, Number(arg('loud-spike', 1.8)) || 1.8)); // 音量比基线高多少倍算'响了'
-const minGapMs = Math.max(0, Math.min(30, Number(arg('min-gap', 3)) || 3)) * 1000; // 两次留帧至少隔多久
+// 2026-11-26 修：原来写的是 `Number(arg('min-gap', 3)) || 3`，而 0 是 falsy，
+// 于是 `--min-gap 0`（想表示「不留最小间隔」）会被悄悄改成 3 秒 —— 快剪调参时
+// 这个 0 一直被吃掉，看到的现象是「明明传了 0，还是一秒多才一张」。
+// max-grids 的 0（不限制张数）同理被吃成默认值。
+const minGapArg = Number(arg('min-gap', TUNING.minGap));
+// 2026-11-26 狗修金定：区间跟 tuning.mjs 的 TUNING_RANGE 对齐 —— 慢抓 1~10 秒、快剪 0.1~5 秒。
+// 原来下限是 0、上限 30/10，数值能填到"整段不看"那种没意义的量级。
+const minGapMs = Math.max(1, Math.min(10, Number.isFinite(minGapArg) ? minGapArg : TUNING.minGap)) * 1000; // 两次留帧至少隔多久
 const cols = Math.max(1, Math.min(4, Number(arg('cols', 2)) || 2));           // 每张几列
 const rows = Math.max(1, Math.min(4, Number(arg('rows', 2)) || 2));           // 每张几行
 const perGrid = cols * rows;
-const maxGrids = Math.max(0, Math.min(40, Number(arg('max-grids', TUNING.maxGrids)) || TUNING.maxGrids));
+const maxGridsArg = Number(arg('max-grids', TUNING.maxGrids));
+const maxGrids = Math.max(0, Math.min(40, Number.isFinite(maxGridsArg) ? maxGridsArg : TUNING.maxGrids));
 
 // ── 自适应宫格 + 窗口内挑最强（2026-11-25）──────────────────────────────────
 // 两个都默认开；关掉就退回老行为（--adapt 0 / --pick-best 0）。
@@ -88,8 +97,55 @@ const ADAPT_FORCE = String(arg('adapt-force', '') || '');    // 测试用：fast
 // 快剪时加密度（2026-11-25）：留帧间隔 3s → fast-min-gap（默认 1s）；
 // 扫描节拍 0.6s → fast-scan（默认 0.2s）。实测 node 每跳的往返会被播放器渲染挤，
 // 请求 0.2 秒只能拿到约 0.44 秒/跳，但仍然比 0.62 秒快得多。慢片完全不受影响。
-const FAST_MIN_GAP = Math.max(0, Math.min(10, Number(arg('fast-min-gap', 1)))) * 1000;
-const FAST_SCAN_MS = Math.max(80, Math.min(2000, Number(arg('fast-scan', 0.2)) * 1000));
+const fastMinGapArg = Number(arg('fast-min-gap', TUNING.fastMinGap));
+// 2026-11-26 狗修金定：下限 0.2 秒、上限 5 秒。0.2 秒 = 5 帧/秒，已经是扫描节拍的极限；
+// 再小（0.1 / 0）填了也没用 —— 那一刻根本没扫到新画面，只会让人以为能更密。
+const FAST_MIN_GAP = Math.max(0.2, Math.min(5, Number.isFinite(fastMinGapArg) ? fastMinGapArg : TUNING.fastMinGap)) * 1000;
+// 2026-11-26 加：快剪扫描节拍进参数文件（原来写死 0.2 秒）。这才是"最快能抓多密"的真上限 ——
+// 留帧间隔（fast-min-gap）填得比它小没有意义，那一刻根本没扫到新画面。
+const fastScanArg = Number(arg('fast-scan', TUNING.fastScan));
+const FAST_SCAN_MS = Math.max(100, Math.min(1000, Number.isFinite(fastScanArg) ? fastScanArg : TUNING.fastScan) * 1000);
+// 背景带门槛（2026-11-26 狗修金提的）：静对话里人物在动、背景纹丝不动，
+// 全图平均会被大片静止背景拉低，同一张脸能拍七遍。实测（芙莉莲 9:51 段）：
+// 跳过的帧 bg 中位 0.63、最大 10.7；真换镜头的帧 bg 最低 13.6 —— 2 这个门槛卡得住。
+// 换镜头时背景必然跟着变，所以它不挡真变化；只挡「镜头没动、人在动」。
+// 背景带门槛的默认值来自参数文件（设置页「陪看」分区那条「背景门槛」），命令行显式给了才覆盖。
+// 注意 0 是合法值（=关掉背景门槛），不能用 `|| 默认值`，否则 0 会被悄悄吃掉。
+const bgMoveArg = Number(arg('bg-move', TUNING.bgMove));
+const BG_MOVE = Math.max(0, Math.min(50, Number.isFinite(bgMoveArg) ? bgMoveArg : TUNING.bgMove));
+// ── B 版判据（2026-11-27 狗修金定）─────────────────────────────────────────
+// 三个新判据，都是为了「该留的没被删」：
+//   cut-spike    切镜判据：这一跳的变化 >= **局部基线**（最近 8 跳的中位）× 这个倍数，才算切镜。
+//                为什么不直接用「th × 倍数」：实测 T03（芙莉莲 12:39 那段）开头 5 秒画面本来就
+//                在剧烈动（d 15~42），按倍数算是「每跳都超阈值」，19 秒放了 19 帧。
+//                切镜的特征不是「变化大」，是「相对刚才突然一大截」——所以跟局部基线比。
+//   ham-same     「同一张图」的结构距离上限：与上一张留住的帧 dHash 距离 < 它就当同一张，删。
+//                这一条把「刚留过、所以别留」从**时间**换成了**内容**——时间只是近似。
+//   max-skip     空档上限：连续跳这么多张之后，下一张硬留（但结构没变的不硬留）。
+//   strong-gap   切镜的冷却（毫秒）：再强也不许无限连拍。
+//   hard-min     空档上限硬留时，距上次留帧的最小墙钟间隔（毫秒）。
+// 2026-11-28（狗修金）：这几项以前写死成命令行默认值，设置页/播放器面板上调不到 ——
+// 「设置」只覆盖了一半参数，等于调了也不一定有效。现在全部从参数文件取，命令行仍然优先。
+// 单位：参数文件里 strongGap / hardMin 用「秒」（面板上好填），脚本内部用毫秒。
+const cutSpikeArg = Number(arg('cut-spike', TUNING.cutSpike));
+const CUT_SPIKE = Math.max(1.2, Math.min(10, Number.isFinite(cutSpikeArg) ? cutSpikeArg : TUNING.cutSpike));
+const hamSameArg = Number(arg('ham-same', TUNING.hamSame));
+const HAM_SAME = Math.max(0, Math.min(40, Number.isFinite(hamSameArg) ? hamSameArg : TUNING.hamSame));
+const strongGapArg = Number(arg('strong-gap', TUNING.strongGap * 1000));
+const STRONG_GAP = Math.max(0, Math.min(2000, Number.isFinite(strongGapArg) ? strongGapArg : TUNING.strongGap * 1000));
+const maxSkipArg = Number(arg('max-skip', TUNING.maxSkip));
+const MAX_SKIP = Math.max(1, Math.min(20, Number.isFinite(maxSkipArg) ? maxSkipArg : TUNING.maxSkip));
+const hardMinArg = Number(arg('hard-min', TUNING.hardMin * 1000));
+const HARD_MIN = Math.max(0, Math.min(10000, Number.isFinite(hardMinArg) ? hardMinArg : TUNING.hardMin * 1000));
+// 2026-11-28 加：快剪不是「批次中位超过阈值」才进，而是**切镜当场触发、保持一小段**。
+// 见 state.tick 里 hot 那段注释（实测 03:44 大旋转时还在慢档）。
+const fastHoldArg = Number(arg('fast-hold', TUNING.fastHold));
+const FAST_HOLD = Math.max(500, Math.min(15000, Number.isFinite(fastHoldArg) ? fastHoldArg * 1000 : TUNING.fastHold * 1000));
+// 「大变化」相对阈值的倍数：到了就当刚发生过切镜，同样买一段快剪。
+// 2.4 是拿 BV1hyWF61EnQ 那段定的：03:44 旋转时 d=206（阈值 19），平时 20~40 ——
+// 1.8 倍太松（45 在正片里出现过几十次，等于全程快剪，实测 90 秒留了 69 格），
+// 2.4 倍（≈46）只在真突兀的地方亮，旋转那几秒照样连着触发。
+const HOT_RATIO = 2.4;
 // 九格（2026-11-26 定，默认开）：两档都 3×3、短边 243，整图 1296×729。
 // 1920×720 送进模型会被缩到约 1300 长边，每格 433×244；九格不缩、每格 432×243 ——
 // 清晰度一样，一张多装 3 帧、字节还少两成。想退回老样子：--nine 0。
@@ -97,7 +153,9 @@ const NINE = Number(arg('nine', 1)) !== 0;
 const PAGE_CFG = {
   adapt: ADAPT, adaptMedian: ADAPT_MED, fastCols: FAST_COLS, fastRows: FAST_ROWS,
   pickBest: PICK_BEST, bestRatio: BEST_RATIO, force: ADAPT_FORCE, fastMinGapMs: FAST_MIN_GAP,
-  nine: NINE,
+  nine: NINE, bgMove: BG_MOVE,
+  cutSpike: CUT_SPIKE, hamSame: HAM_SAME, strongGapMs: STRONG_GAP, maxSkip: MAX_SKIP, hardMinMs: HARD_MIN,
+  fastHoldMs: FAST_HOLD, hotRatio: HOT_RATIO,
 };
 // 一张图一张图往外送，调用方（模型）用 base64 塞进一条消息里，太大会被静默丢掉而 ok 还是 true。
 // 2.6MB 是实测的安全线（base64 后约 3.5MB）；六格 1920×720 一张约 140KB，到顶约 18 张。
@@ -111,11 +169,119 @@ const MAX_BYTES = Number(process.env.FISH_EYE_MAX_BYTES) > 0 ? Number(process.en
 // 关掉：--sub-ocr 0。装了 OCR 才有文本，没装就只留画面宫格。
 const SUB_OCR = Number(arg('sub-ocr', 1)) !== 0;
 const subGapMs = Math.max(600, Math.min(10000, Number(arg('sub-gap', 1.5)) * 1000 || 1500));
-const subConf = Math.max(0, Math.min(1, Number(arg('sub-conf', 0.9)) || 0.9));
+// 2026-11-29（狗修金：「要不还是降一点？」）：0.9 → 0.8。
+// 改完预处理（灰度反色+裁紧）之后，0.9 会漏掉置信度 0.85~0.89 的真句
+// （实测「我在提防趁這個空檔躲起來的費倫」就是 0.87 被拦），0.8 能收进来，
+// 而这一档里没有出现整句乱码——乱码通常掉到 0.6 以下。
+const subConf = Math.max(0, Math.min(1, Number.isFinite(Number(arg('sub-conf', 0.8))) ? Number(arg('sub-conf', 0.8)) : 0.8));
+// 2026-11-29（③）：字幕自己采样 —— 多久看一次底部（毫秒）、两次存条之间至少隔多久。
+// 这两个跟抓帧节拍脱钩：慢档 2.5 秒一跳、2 倍速时字幕只停 1 秒，靠抓帧节拍必然漏句。
+const subPollArg = Number(arg('sub-poll', 300));
+const SUB_POLL_MS = Math.max(150, Math.min(1500, Number.isFinite(subPollArg) ? subPollArg : 300));
+const subMinGapArg = Number(arg('sub-min-gap', 500));
+const SUB_MIN_GAP_MS = Math.max(200, Math.min(3000, Number.isFinite(subMinGapArg) ? subMinGapArg : 500));
+PAGE_CFG.subPollMs = SUB_POLL_MS;
+PAGE_CFG.subMinGapMs = SUB_MIN_GAP_MS;
 const PY = process.env.FISH_EYE_PYTHON || 'python';
 
 const wantBv = String(arg('bv', '') || '');
 const asJson = process.argv.includes('--json');
+
+// ── 弹幕（2026-11-27 狗修金定，方案 B）────────────────────────────────────
+// 三条原则：
+//   ① **不烧进画面**。弹幕压上去会挡脸、挡字幕，九格里的小字模型也读不清。它当「字幕」用：
+//      一批跑完顺手拉这一段，过滤抽样之后作为一小段文字附在结果里。
+//   ② **抽样不取热**。最热的往往是刷屏烂梗；按时间均匀撒，每批默认 20 条封顶。
+//   ③ **落后 60 秒**。这是最重要的一条：她看到哪，弹幕才放到哪——「后面XX死了」「这集封神」
+//      这类剧透就永远追不上她。没看过的番不至于被弹幕毁掉。
+const DM_ON = Number(arg('danmaku', 1)) !== 0;
+const dmLagArg = Number(arg('dm-lag', 60));
+const DM_LAG = Math.max(0, Math.min(300, Number.isFinite(dmLagArg) ? dmLagArg : 60));
+const dmMaxArg = Number(arg('dm-max', 20));
+const DM_MAX = Math.max(3, Math.min(60, Number.isFinite(dmMaxArg) ? dmMaxArg : 20));
+const BILI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+/** bv（BV 号或 ep 号）→ cid。番剧那条要走 pagelist，视频走 view。拿不到就返回 0，绝不抛。 */
+async function biliCidFor(bv) {
+  const id = String(bv || '');
+  const opt = { headers: { 'user-agent': BILI_UA, referer: 'https://www.bilibili.com/' }, signal: AbortSignal.timeout(8000) };
+  try {
+    if (/^ep\d+$/.test(id)) {
+      // 番剧要查 pgc 的 season：x/player/pagelist 只认 aid/bvid，传 ep_id 会 -400（2026-11-27 实测）
+      const epId = Number(id.slice(2));
+      const j = await (await fetch(`https://api.bilibili.com/pgc/view/web/season?ep_id=${epId}`, opt)).json();
+      const eps = j?.result?.episodes || [];
+      const hit = eps.find((e) => Number(e.ep_id) === epId) || eps[0];
+      return Number(hit?.cid) || 0;
+    }
+    if (/^BV[0-9A-Za-z]{10}$/.test(id)) {
+      const j = await (await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${id}`, opt)).json();
+      return Number(j?.data?.cid) || 0;
+    }
+  } catch { /* 网络抖动就当没有弹幕 */ }
+  return 0;
+}
+
+/** 拉一条片的全部弹幕 → [{t, text}]。接口偶尔 gzip/deflate，解不开再按明文处理。 */
+async function fetchDanmaku(cid) {
+  const res = await fetch(`https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`, {
+    headers: { 'user-agent': BILI_UA, referer: 'https://www.bilibili.com/' },
+    signal: AbortSignal.timeout(15000),
+  });
+  const raw = Buffer.from(await res.arrayBuffer());
+  let xml = raw.toString('utf8');
+  if (!xml.includes('<d p=')) {
+    for (const fn of [zlib.inflateRawSync, zlib.inflateSync, zlib.gunzipSync]) {
+      try { xml = fn(raw).toString('utf8'); break; } catch { /* 换下一种 */ }
+    }
+  }
+  if (!xml.includes('<d p=')) return [];
+  const decode = (s) => String(s)
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  const items = [];
+  for (const m of xml.matchAll(/<d p="([^"]*)"[^>]*>([\s\S]*?)<\/d>/g)) {
+    const parts = String(m[1]).split(',');
+    const t = Number(parts[0]);
+    const mode = Number(parts[1]);
+    if (!Number.isFinite(t)) continue;
+    if (mode === 7 || mode === 8) continue;      // 高级/代码弹幕：读不懂还占地方
+    const text = decode(m[2]);
+    if (text) items.push({ t, text });
+  }
+  return items;
+}
+
+// 刷屏/无信息类：整条就是这些，直接扔。宁可漏掉一句，也别把「哈哈哈哈哈哈」占掉一格。
+const DM_JUNK = /^(签到|打卡|许愿|来了|前排|沙发|第一|沙发|前排|占座|冒泡|路过|awsl|yyds|爷青回|\d+|6+|哈+|啊+|草+|牛+|赞+|好+|顶+|好耶|妙啊|前排围观)[!！。.~～]*$/i;
+
+/** 过滤 + 抽样：按时间均匀，每条限长，同文只留一条。返回 [{t,text}]。 */
+function pickDanmaku(list, from, to, max) {
+  const seen = new Set();
+  const clean = [];
+  for (const x of list) {
+    const text = String(x.text || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 40) continue;
+    if (!/[\u4e00-\u9fa5a-zA-Z0-9]/.test(text)) continue;   // 纯符号/纯表情
+    if (DM_JUNK.test(text)) continue;
+    if (seen.has(text)) continue;                            // 刷屏只留第一条
+    seen.add(text);
+    clean.push({ t: +Number(x.t).toFixed(1), text });
+  }
+  if (!clean.length) return [];
+  if (clean.length <= max) return clean;
+  // 按时间分桶，每桶取一条 —— 不然「整段取 20 条」会全挤在开头几十秒
+  clean.sort((a, b) => a.t - b.t);
+  const span = Math.max(1, to - from);
+  const buckets = Array.from({ length: max }, () => []);
+  for (const x of clean) {
+    const k = Math.min(max - 1, Math.max(0, Math.floor(((x.t - from) / span) * max)));
+    buckets[k].push(x);
+  }
+  const out = [];
+  for (const b of buckets) if (b.length) out.push(b[Math.floor(b.length / 2)]);
+  return out;
+}
 
 // ── OCR：字幕条 → 文本（用 RapidOCR，Python 侧批量跑）──────────────────────
 // 为什么是 RapidOCR 不是 tesseract：实测 tesseract 的中文模型是印刷体训练的，
@@ -225,10 +391,66 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
   const FCOLS = ${cfg.fastCols}, FROWS = ${cfg.fastRows};
   const NINE = ${cfg.nine ? 1 : 0};   // 两档 3×3 九格（短边 243，整图 1296×729）
   const ADAPT = ${cfg.adapt ? 1 : 0}, ADAPT_MED = ${cfg.adaptMedian}, FORCED = ${JSON.stringify(cfg.force || '')};
+  const BGMOVE = ${Number(cfg.bgMove) || 2};   // 背景带变化低于它 = 镜头没换，不算换画面
+  // B 版（2026-11-27）：强变化豁免 / 结构去重 / 空档上限
+  const CUT_SPIKE = ${Number.isFinite(Number(cfg.cutSpike)) ? Number(cfg.cutSpike) : 2.5};
+  const HAM_SAME = ${Number.isFinite(Number(cfg.hamSame)) ? Number(cfg.hamSame) : 12};
+  const STRONG_GAP = ${Number.isFinite(Number(cfg.strongGapMs)) ? Number(cfg.strongGapMs) : 250};
+  const MAX_SKIP = ${Number.isFinite(Number(cfg.maxSkip)) ? Number(cfg.maxSkip) : 2};
+  const HARD_MIN = ${Number.isFinite(Number(cfg.hardMinMs)) ? Number(cfg.hardMinMs) : 1000};
   const PICK_BEST = ${cfg.pickBest ? 1 : 0}, BEST_RATIO = ${cfg.bestRatio};
-  const FMIN_GAP = ${cfg.fastMinGapMs || 1000};   // 快剪时的留帧间隔（毫秒）
+  const FMIN_GAP = ${Number.isFinite(Number(cfg.fastMinGapMs)) ? Number(cfg.fastMinGapMs) : 1000};   // 快剪时的留帧间隔（毫秒）；0 是有效值，不能用 || 吞掉
+  // 2026-11-28：快剪由「切镜当场触发 + 保持一段」进，不再等批次中位（见 tick 里 hot）
+  const FAST_HOLD = ${Number.isFinite(Number(cfg.fastHoldMs)) ? Number(cfg.fastHoldMs) : 4000};
+  const HOT_RATIO = ${Number.isFinite(Number(cfg.hotRatio)) ? Number(cfg.hotRatio) : 2.4};
   const SUB_GAP = ${subGapMs};
-  const state = { ok: true, prevLum: null, prevSub: null, lastT: -99, lastKeepAt: 0, lastStripAt: 0, strips: 0, cur: null, pending: null, mode: 'base', recentDiffs: [] };
+  // 2026-11-29（③）：字幕采样自己的节拍与最小间隔（毫秒）。不再跟抓帧节拍走。
+  const SUB_POLL = ${Number.isFinite(Number(cfg.subPollMs)) ? Number(cfg.subPollMs) : 300};
+  const SUB_MIN_GAP = ${Number.isFinite(Number(cfg.subMinGapMs)) ? Number(cfg.subMinGapMs) : 500};
+  // 一句话至少显示这么久才算"字幕"（火星/闪光是不会停的）。2 倍速下字幕只停 0.75~1 秒，400ms 够用。
+  const SUB_STABLE = 400;
+  // 2026-11-27（副本·纯记账版）：只加测量，不动判定。
+  //   lastKeptLum / lastKeptHash —— 上一张「留住的」帧的向量和结构哈希。判定用的还是 prevLum（上一跳）。
+  //   skipRun                    —— 已经连续跳过几跳（空档上限要用的数）。
+  //   这几个字段现在只被读去做统计，没有任何一行判定依赖它们。
+  const state = {
+    ok: true, prevLum: null, prevSub: null, lastT: -99, lastKeepAt: 0, lastStripAt: 0, strips: 0,
+    cur: null, pending: null, mode: 'base', recentDiffs: [],
+    lastKeptLum: null, lastKeptHash: '', prevHash: '', hasKept: false, skipRun: 0, maxSkipRun: 0,
+    lastStrongAt: 0,
+    fastUntil: 0,   // 2026-11-28：快剪保持到这个时刻（Date.now() 毫秒）。切镜/大变化当场续期。
+  };
+  // 结构哈希（dHash 64 位，返回 16 位十六进制串）：
+  // 从 32×18 的亮度图上按固定网格取 9×8 个点，比同一行相邻两点的明暗 → 64 个 bit。
+  // 为什么不用亮度差判「是不是同一张图」：亮度差对**整体位移/缩放**很敏感、对**结构变化**不敏感，
+  // 正好跟我们要的相反。慢推近 = 同一张图放大（该删），水墨打戏 = 结构变了（该留）。
+  state.hashOf = (lum) => {
+    const xs = [0, 4, 8, 12, 15, 19, 23, 27, 31];
+    // 2026-11-28：采样行从 [0,2,5,7,10,12,15,17] 改成只取上半幅。
+    // 原来 8 行里 12/15/17 三行落在底部字幕带 —— 37.5% 的结构位被字幕占着，
+    // 一句字幕换掉就能把 ham 抬到 20+，于是「同一张脸、只有字幕不同」那几格永远判不出重复
+    // （实测 BV1hyWF61EnQ 04:07~04:27 那张：六格几乎一模一样）。
+    const ys = [0, 1, 3, 4, 6, 7, 9, 11];
+    let h1 = 0, h2 = 0, bit = 0;
+    for (let gy = 0; gy < 8; gy += 1) {
+      const row = ys[gy] * 32;
+      for (let gx = 0; gx < 8; gx += 1) {
+        const one = lum[row + xs[gx]] > lum[row + xs[gx + 1]] ? 1 : 0;
+        if (bit < 32) h1 = (h1 << 1) | one; else h2 = (h2 << 1) | one;
+        bit += 1;
+      }
+    }
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+  };
+  state.hamOf = (ha, hb) => {
+    if (!ha || !hb || ha.length !== 16 || hb.length !== 16) return null;
+    let n = 0;
+    for (let i = 0; i < 16; i += 1) {
+      const x = parseInt(ha[i], 16) ^ parseInt(hb[i], 16);
+      n += (x & 1) + ((x >> 1) & 1) + ((x >> 2) & 1) + ((x >> 3) & 1);
+    }
+    return n;
+  };
   const probe = document.createElement('canvas');
   probe.width = 32; probe.height = 18;
   state.probeCtx = probe.getContext('2d', { willReadFrequently: true });
@@ -236,7 +458,14 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
   const subProbe = document.createElement('canvas');
   subProbe.width = 64; subProbe.height = 16;
   state.subCtx = subProbe.getContext('2d', { willReadFrequently: true });
-  // 裁字幕条：反色二值化（白字→黑字白底），RapidOCR 对这种最准
+  // 裁字幕条：**灰度反色 + 裁到文字那一行**（2026-11-29 实测改的）
+  // 原来做的是「亮于 220 的像素变黑、其余变白」的硬二值化，听起来干脆，实际把字的笔画削掉了：
+  // 半透明描边 + 抗锯齿的灰边全被抹平，复杂字（應/實/對/處/餘）一读一个错。
+  // 六句同一段实测（同一批帧、五种预处理）：
+  //   硬二值 220 ：全部带错字，置信度 0.80~0.95
+  //   灰度反色+裁紧：六句里四句全对，另两句只错一个字，置信度 0.87~1.00
+  //     「但光是應付眼前實力相当的對手」「就費了全力」「我最清楚自己的可怕之处了」都对上了。
+  // 所以现在只做反色（保留灰度层次），并按亮像素的外接框把空白边裁掉，再交给 OCR。
   state.pickStrip = (v, t) => {
     const W = v.videoWidth, H = v.videoHeight;
     const sx = Math.round(W * 0.15), sy = Math.round(H * 0.80);
@@ -250,16 +479,142 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     const img = ctx.getImageData(0, 0, c.width, c.height);
     const px = img.data;
     const out = ctx.createImageData(c.width, c.height);
-    for (let i = 0; i < px.length; i += 4) {
-      const L = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
-      const val = L > 220 ? 0 : 255;
-      out.data[i] = out.data[i + 1] = out.data[i + 2] = val;
+    let bright = 0;                       // 亮像素 = 白字本体
+    let minX = c.width, maxX = -1, minY = c.height, maxY = -1;
+    for (let i = 0, k = 0; i < px.length; i += 4, k += 1) {
+      const r = px[i], g = px[i + 1], b = px[i + 2];
+      const L = r * 0.299 + g * 0.587 + b * 0.114;
+      const inv = 255 - L;                // 反色：白字变黑字，灰边保留成灰
+      out.data[i] = out.data[i + 1] = out.data[i + 2] = inv;
       out.data[i + 3] = 255;
+      // 只有「三通道都亮」才算白字（跟采样那边同一把尺子）：纯白文字 ≈ 255/255/255，
+      // 橙红爆闪 R 高 B 低，于是不会被算成字、也不会把外接框撑到整幅。
+      if (r > 200 && g > 200 && b > 200) {
+        bright += 1;
+        const x = k % c.width, y = (k / c.width) | 0;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
     }
+    // 空白条不存：白字通常占 0.4%~45%；比这少=没字（动作/火花），比这多=整屏白/闪白。
+    const ratio = bright / Math.max(1, c.width * c.height);
+    if (ratio < 0.004 || ratio > 0.45) return null;
+    // 2026-11-29：再挡一层「不像字幕」的条。实测 9 张里有 4 张是垃圾（空条、「六」、「Mn」）——
+    // 那些是火花/高光，不是字。字幕有两个形状特征：
+    //   ① 横着长：一句字幕横跨大半个窗口；火花/高光是个小点。
+    //   ② 竖着居中：字幕文字落在这一条的中间地带，不会贴着上下边。
+    if (maxX <= minX || maxY <= minY) return null;
+    const wideRatio = (maxX - minX) / c.width;
+    const midY = ((minY + maxY) / 2) / c.height;
+    if (wideRatio < 0.18) return null;
+    if (midY < 0.2 || midY > 0.8) return null;
     ctx.putImageData(out, 0, 0);
+    // 按外接框裁掉上下左右的大片空白（两侧 15%+15% 的余量本来是白送的），留 8px 边。
+    const pad = 8;
+    const bx = Math.max(0, minX - pad), by = Math.max(0, minY - pad);
+    const bw = Math.min(c.width - bx, (maxX - minX) + pad * 2);
+    const bh = Math.min(c.height - by, (maxY - minY) + pad * 2);
+    let final = c;
+    if (bw > 20 && bh > 20 && (bw < c.width - 2 || bh < c.height - 2)) {
+      const t2 = document.createElement('canvas');
+      t2.width = bw; t2.height = bh;
+      t2.getContext('2d').drawImage(c, bx, by, bw, bh, 0, 0, bw, bh);
+      final = t2;
+    }
     state.strips += 1;
-    return { url: c.toDataURL('image/png'), t: +t.toFixed(1), w: c.width, h: c.height };
+    return { url: final.toDataURL('image/png'), t: +t.toFixed(1), w: final.width, h: final.height };
   };
+
+  // ── 字幕独立采样（2026-11-29，狗修金选的 ③）──────────────────────────────
+  // 原来字幕是**跟抓帧节拍一起看**的：慢档 2.5 秒才看一眼、抓完还要停 1.5 秒。
+  // 1x 时一句字幕停 2~3 秒，勉强够；2x 只剩 1~1.5 秒，几乎必然整句漏掉。
+  // 实测（4K 原片 60 秒）：26 张条里 9 张有字，最后只采信 2 句。
+  // 现在：页面里自己按 SUB_POLL 毫秒看一次底部，变化就裁条排队；tick 只把队交回 node。
+  // 另外把**检测窗口和裁切窗口对齐**（都是 0.80~0.98）——原来检测看 0.70~0.96、
+  // 裁切裁 0.80~0.98，动作画面一动检测就以为字幕变了，抓回来一堆空白条白烧 OCR。
+  state.subQueue = [];
+  state.drainSubStrips = () => {
+    if (!state.subQueue.length) return [];
+    const out = state.subQueue.slice(0, 12);   // 一次最多交 12 张，别把一条消息撑爆
+    state.subQueue = state.subQueue.slice(out.length);
+    return out;
+  };
+  if (SUB_GAP > 0) {
+    state.subTimer = setInterval(() => {
+      try {
+        if (!state.ok) { clearInterval(state.subTimer); return; }
+        const v = document.querySelector('video');
+        if (!v || !v.videoWidth || v.paused || v.ended) return;
+        const t = +v.currentTime.toFixed(1);
+        const sy = Math.round(v.videoHeight * 0.80);
+        const sh = Math.max(1, Math.round(v.videoHeight * 0.18));
+        const sc = state.subCtx;
+        // 2026-11-29①（狗修金选的那个）：**关掉平滑**再缩。
+        // 原来这一缩是把整块平均下去：3 像素粗的白字笔画被邻着一起平均成灰，
+        // 于是「字在不在」要看背景脸不脸黑——字幕压在电光/火焰上时，那一格时亮时暗，
+        // 指纹一直抖，永远熬不到"稳定"，整句就漏了（实测「施展地獄業火的魔法」就是这么丢的）。
+        // 关掉平滑 = 缩小时直接取源像素（最近邻），白字再细也不会被抹成灰。
+        sc.imageSmoothingEnabled = false;
+        sc.drawImage(v, 0, sy, v.videoWidth, sh, 0, 0, 64, 16);
+        const sd = sc.getImageData(0, 0, 64, 16).data;
+        const sn = 64 * 16;
+        // 只认「字幕的样子」：白字是亮的。太少的亮像素=没字，太多=整屏白/闪白。
+        let bright = 0;
+        const mask = new Uint8Array(sn);
+        // 2026-11-29①：**「白字」比「亮」窄一层** —— 要求三个通道都亮（无色的白），
+        // 不是平均亮度高就行。实测漏掉的那句「施展地獄業火的魔法」压在爆闪上：
+        // 整条画面是橙红的亮，按"亮"算亮像素占到七成 → 被判成"闪白"整段跳过；
+        // 但文字是纯白（R≈G≈B≈255），火光是有色的（R 高、B 低），这一条就能分开。
+        for (let i = 0, k = 0; i < sd.length; i += 4, k += 1) {
+          const r = sd[i], g = sd[i + 1], b = sd[i + 2];
+          if (r > 200 && g > 200 && b > 200) { bright += 1; mask[k] = 1; }
+        }
+        const ratio = bright / sn;
+        const looksLikeText = ratio >= 0.004 && ratio <= 0.45;
+        const wall = Date.now();
+        // ── 稳定判据（2026-11-29 改）─────────────────────────────────────────
+        // 原来拿「整块掩码的指纹」判稳定，背景一亮指纹就变 → 压在动背景上的字幕永远等不到稳定。
+        // 现在拆成两件事：
+        //   稳定 = **亮像素的个数**差不多（±15%）持续 400 毫秒 —— 一句字幕停住时这个数很稳，
+        //          火星/碎屑划过时它一直在跳，所以能分开。
+        //   新鲜 = 跟**上次存下的那张**掩码比，差异 >=6% 才算新出现的一句
+        //          （个数差不多但字换了，靠这一条认出来）。
+        if (!looksLikeText) {
+          state.candMask = null;
+        } else {
+          // 稳定 = 掩码**结构上**没怎么变（85% 的格子一致），而不是"亮像素个数不变"。
+          // 换了个判法：爆闪里白核在动，个数跳得厉害（51.5 那句就卡死在这一步），
+          // 但字幕本身这几百毫秒里是钉住的 —— 比较结构更贴这个事实。
+          const cand = state.candMask;
+          let same = 0;
+          if (cand) { for (let k = 0; k < sn; k += 1) if (cand[k] === mask[k]) same += 1; }
+          if (!cand || same / sn < 0.85) {
+            state.candMask = mask.slice();
+            state.candAt = wall;
+          } else if ((wall - (state.candAt || 0)) >= SUB_STABLE) {
+            let diff = 0;
+            const last = state.lastMask;
+            for (let k = 0; k < sn; k += 1) if (last && last[k] !== mask[k]) diff += 1;
+            const novel = !last || diff / sn >= 0.03;
+            if (novel && (wall - state.lastStripAt) >= SUB_MIN_GAP) {
+              state.lastStripAt = wall;
+              const strip = state.pickStrip(v, t);
+              if (strip) {
+                // 只有**真存下来**才记成「这句处理过了」。原来先记后存，
+                // 被节流或裁切判空的那一句会被永久跳过（实测 6 次变化只出 2 句）。
+                state.lastMask = mask.slice();
+                state.subChanges = (state.subChanges || 0) + 1;
+                state.subQueue.push(strip);
+                if (state.subQueue.length > 40) state.subQueue.shift();   // 堆太多就丢最旧的（node 没来得及取）
+              }
+            }
+          }
+        }
+      } catch { /* 页面里抛错也不能把定时器弄死 */ }
+    }, SUB_POLL);
+  }
 
   // 音量：接管 video 的音频输出，读实时频谱。跨域没被静音（实测 2026-11-23），
   // 但万一被静音（ctx 挂起/报错），就退回不分析音量，画面照抓。
@@ -315,6 +670,8 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
   state.chooseMode = () => {
     if (FORCED === 'fast' || FORCED === 'slow') return FORCED;
     if (!ADAPT) return 'base';
+    // 2026-11-28：切镜/大变化触发的快剪优先于中位判据（保持期内不来回翻档）
+    if (state.fastUntil > Date.now()) return 'fast';
     const a = state.recentDiffs.slice(-6).slice().sort((x, y) => x - y);
     if (a.length < 2) return 'base';
     const med = a[Math.floor(a.length / 2)];
@@ -322,6 +679,11 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     if (state.mode === 'fast') return med >= ADAPT_MED * 0.7 ? 'fast' : 'base';
     return med >= ADAPT_MED ? 'fast' : 'base';
   };
+  // 2026-11-27（副本）：强制档（--adapt-force，只有测试会用）要在**第一跳**就生效。
+  // 原来 state.mode 初值是 'base'、只在 commit 里更新，而 pick-best 打开时第一次 commit
+  // 是空操作（pending 还没建），于是强制 fast 要等到第二次落帧才生效 —— 头一跳仍按慢档的
+  // min-gap 判，夹具就不稳（实测同一段两次跑出 13 帧 / 10 帧，真转场一次留一次没留）。
+  state.mode = state.chooseMode();
   // 格子大小跟着源比例走（2026-11-25）：原来写死 640×360，竖屏 1080×1920 塞进去就被横着拉扁。
   // 现在短边固定 360、长边按源比例算：16:9 → 640×360，9:16 → 360×640；长边超 720 再整体缩。
   state.pickCell = (shortSide) => {
@@ -480,37 +842,90 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     const lum = new Float32Array(n);
     for (let i = 0, j = 0; i < d.length; i += 4, j++) lum[j] = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
     let diff = 0;
+    let diffAll = 0;   // 整幅的原始变化量（含底部字幕带），只记账、不参与判定
+    // 背景带（2026-11-26 狗修金提的）：只算画面外围一圈（上下两行 + 左右两列）。
+    // 静对话时人物在中间动、背景几乎不动 → 全图平均被大片静止背景拉低，
+    // 于是「同一张脸拍了 7 遍」也能过阈值；外围这一圈不受影响，
+    // 换镜头/打戏时它才会跟着变。用来分辨「镜头内人物在动」和「真的换了画面」。
+    let diffBg = 0;
     if (state.prevLum) {
       for (let k = 0; k < n; k++) diff += Math.abs(lum[k] - state.prevLum[k]);
       diff /= n;
+      let bgSum = 0, bgN = 0;
+      for (let gy = 0; gy < 18; gy += 1) {
+        const edgeRow = (gy === 0 || gy === 17);
+        for (let gx = 0; gx < 32; gx += 1) {
+          if (!edgeRow && gx !== 0 && gx !== 31) continue;
+          const k = gy * 32 + gx;
+          bgSum += Math.abs(lum[k] - state.prevLum[k]);
+          bgN += 1;
+        }
+      }
+      diffBg = bgN ? bgSum / bgN : 0;
     }
+    // ── 字幕带（2026-11-28 诊断用：**只量，不参与判定**）────────────────────
+    // 狗修金发现「烧在画面里的字幕好像会影响快剪判断」。这里把它单独量出来：
+    //   dTop = 上半幅（18 行里的 0~11 行）的平均变化
+    //   dSub = 底部字幕带（12~17 行）的平均变化
+    //   bgTop = 背景带，但**刨掉底部那一条**（字幕换句时它整条在变，会把「背景动了」骗出来）
+    // 先只记数；等对着片子看清字幕到底贡献了多少，再决定要不要把它从判据里剔掉。
+    let dTop = 0, dSub = 0, bgTop = 0;
+    if (state.prevLum) {
+      const SUB_ROW = 12;          // 18 行里从第 12 行往下 ≈ 底部 1/3，B站烧的字幕基本都在这
+      let tSum = 0, tN = 0, sSum = 0, sN = 0, rSum = 0, rN = 0;
+      for (let gy = 0; gy < 18; gy += 1) {
+        const inSub = gy >= SUB_ROW;
+        for (let gx = 0; gx < 32; gx += 1) {
+          const k = gy * 32 + gx;
+          const dd = Math.abs(lum[k] - state.prevLum[k]);
+          if (inSub) { sSum += dd; sN += 1; } else { tSum += dd; tN += 1; }
+          // 背景带（不含字幕带）：顶边整行 + 左右两列（gy 在字幕带之上）
+          const onRing = !inSub && (gy === 0 || gx === 0 || gx === 31);
+          if (onRing) { rSum += dd; rN += 1; }
+        }
+      }
+      dTop = tN ? tSum / tN : 0;
+      dSub = sN ? sSum / sN : 0;
+      bgTop = rN ? rSum / rN : 0;
+      // 2026-11-28：判据换成**只看上半幅**。
+      // 理由（实测 BV1hyWF61EnQ，同一段跑两遍）：
+      //   237s 那跳 d=18.0 差一点过阈值，可上半幅只动了 13.0、背景带只动 1.3 ——
+      //   全幅那 18 里有 28 的变化来自底部字幕换句。字幕一换就「画面变了」，节奏被字幕带着走。
+      // 所以 diff / 背景带都改用不含字幕带的那一半；整幅的原始值留在 diffAll 里，只记账。
+      diffAll = diff;
+      diff = dTop;
+      diffBg = bgTop;
+    }
+    // ── 阴影测量（2026-11-27，副本版：只记账，不参与判定）──────────────────
+    // conc：变化的**空间集中度** = 变化最大的 8 格均值 ÷ 全图均值。
+    //   水墨打戏（机位锁死、人在中间打）：背景格差 ≈0、人物格差 40 → conc 十几
+    //   慢推近 / 暗部噪点（整幅均匀微变）：所有格差 3~4 → conc ≈ 1
+    //   它是「分布」的测量，不是「幅度」的测量，跨片比阈值稳 —— 幅度天生随亮度漂。
+    // ham：与上一张「留住的」帧的汉明距离（64 位结构哈希）。0 = 同一张图的另一种尺寸，
+    //   30+ = 结构换了。慢推近 ham 小、水墨打戏 ham 大。
+    let conc = 0;
+    let hamKept = null;
+    let hamPrev = null;
+    const hash = state.hashOf(lum);
+    if (state.prevLum) {
+      const cell = new Float32Array(n);
+      for (let k = 0; k < n; k += 1) cell[k] = Math.abs(lum[k] - state.prevLum[k]);
+      const top = Array.prototype.slice.call(cell).sort((a, b) => b - a).slice(0, 8);
+      const topMean = top.reduce((s, x) => s + x, 0) / top.length;
+      conc = diff > 0.01 ? Math.round((topMean / diff) * 100) / 100 : 0;
+    }
+    hamKept = state.hasKept ? state.hamOf(state.lastKeptHash, hash) : null;
+    hamPrev = state.hamOf(state.prevHash, hash);
+    state.prevHash = hash;
     const first = !state.prevLum;
     state.prevLum = lum;
     if (!first) { state.recentDiffs.push(diff); if (state.recentDiffs.length > 12) state.recentDiffs.shift(); }
 
-    // ①b 字幕条：底部这条带子变了，就把"字幕那一行"裁下来。
-    //     不做识别（识别在 node 侧批量做）——这里只负责便宜地挑出"值得 OCR"的时刻。
-    let subStrip = null, subDiff = 0;
+    // ①b 字幕条：**不再跟抓帧节拍走**（2026-11-29，③）。
+    // 字幕在页面里自己按 SUB_POLL 毫秒采样、变了就裁条排队（见 state.subTimer），
+    // 这里只把排到的条交回 node —— node 每跳来取，取多少算多少，跟画面留不留无关。
     const now = Date.now();
-    if (SUB_GAP > 0) {
-      const sy = Math.round(v.videoHeight * 0.70);
-      const sh = Math.max(1, Math.round(v.videoHeight * 0.26));
-      const sc = state.subCtx;
-      sc.drawImage(v, 0, sy, v.videoWidth, sh, 0, 0, 64, 16);
-      const sd = sc.getImageData(0, 0, 64, 16).data;
-      const sn = 64 * 16;
-      const sub = new Float32Array(sn);
-      for (let i = 0, j = 0; i < sd.length; i += 4, j++) sub[j] = sd[i] * 0.299 + sd[i + 1] * 0.587 + sd[i + 2] * 0.114;
-      if (state.prevSub) {
-        for (let k = 0; k < sn; k++) subDiff += Math.abs(sub[k] - state.prevSub[k]);
-        subDiff /= sn;
-      }
-      state.prevSub = sub;
-      if ((now - state.lastStripAt) >= SUB_GAP && subDiff >= 2) {
-        state.lastStripAt = now;
-        subStrip = state.pickStrip(v, t);
-      }
-    }
+    const subStrips = state.drainSubStrips ? state.drainSubStrips() : [];
 
     // 纯色转场（白屏/黑屏/闪白）：标准差太小，画面里没有信息，别占格子
     let mL = 0;
@@ -525,15 +940,76 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     const loudHit = !!(loud && loud.hit);
 
     // ③ 决定留不留
-    //   - 单帧变化够大 = 换镜头/动作，立刻留
+    //   - 单帧变化够大、而且背景也跟着变 = 换镜头/动作，留
     //   - 或者刚响了一下 = 事件点，留
-    //   - 否则按时间兜底；但画面几乎完全没动时，兜底时间拉长 6 倍，别把同一片树叶拍六遍
+    //   - 否则按时间兜底；但画面几乎完全没动时，兜底时间拉长 3 倍，别把同一片树叶拍六遍
+    //
+    // 2026-11-26（狗修金定）：加一道「背景门槛」（BGMOVE）。
+    // 静对话里人物在动、背景纹丝不动，全图平均会被大片静止背景拉低，于是同一张脸能
+    // 拍七遍（实测：5 秒里 7 格是同一个芙莉莲）。现在要求背景带也变了才算换画面——
+    // 换镜头时背景必然跟着变，所以不挡真变化，只挡「镜头没动、人在动」。
+    // 这样阈值就能放心调低给快剪用，静对话那边由背景门槛拦着。
     const nearlyStill = diff < 0.3;
-    const forceAfter = forceGapMs * (nearlyStill ? 3 : 1);  // 完全不动（<0.3）= 20×3 = 60 秒才留一张
+    const forceAfter = forceGapMs * (nearlyStill ? 3 : 1);
     const forced = (now - state.lastKeepAt) >= forceAfter;
-    const tooSoon = state.lastKeepAt > 0 && (now - state.lastKeepAt) < (state.mode === 'fast' ? FMIN_GAP : minGapMs);
+    const bgMoved = first || diffBg >= BGMOVE;   // 背景动了 = 真的换了画面
     // 音量只记录、不抓帧：一声爆炸不该多塞一张图，看片的人会被莫名叫醒
-    const keep = first || (!tooSoon && !flat && (diff >= threshold || forced));
+    // ── B 版①：闸口不再各自一票否决 ────────────────────────────────────────
+    // 只有两个闸有硬权力：预算（node 侧，只能否决）、空档上限（只能强制留）。
+    // 其余三个只提供证据：strong（变化多大）、bgMoved（镜头换没换）、samePic（像不像）。
+    // 局部基线：最近 8 跳的变化量中位（**不含这一跳** —— recentDiffs 已经把当前值压进去了）
+    const prevDiffs = state.recentDiffs.slice(0, -1);
+    const baseMed = (() => {
+      const v = prevDiffs.slice().sort((a, b) => a - b);
+      return v.length ? v[Math.floor(v.length / 2)] : 0;
+    })();
+    const spike = baseMed > 0.01 ? diff / baseMed : 99;
+    const strong = diff >= threshold && prevDiffs.length >= 4 && spike >= CUT_SPIKE;  // 切镜：相对局部基线突跳
+    // ── 快剪：切镜当场触发、保持一小段（2026-11-28，狗修金）────────────────
+    // 原话：「镜头快速旋转拉扯那段明明该触发快剪，却只留了三张」。
+    // 实测（BV1hyWF61EnQ 03:44）：那一跳 d=206（阈值 19），当时却还在慢档 ——
+    // 2.5 秒才看一眼，四秒的旋转只捞到 2 张。原因不是判据不灵，是**档位只在拼满一张时重判**，
+    // 而重判看的是最近 6 跳的中位：一次切镜根本吹不动中位数（那次要等到 95 秒后才抬起来）。
+    // 现在：切镜（strong）或明显大变化（>= 阈值 × HOT_RATIO）当场把快剪续上一段，
+    // 过后自动退回慢档；安静段一秒都不多发。
+    const hot = strong || diff >= threshold * HOT_RATIO;
+    if (hot) state.fastUntil = now + FAST_HOLD;
+    // 档位每跳重判：以前只在拼满一张时判，档位永远慢半拍（node 的扫描节拍也跟着慢半拍）
+    state.mode = state.chooseMode();
+    const tooSoon = state.lastKeepAt > 0 && (now - state.lastKeepAt) < (state.mode === 'fast' ? FMIN_GAP : minGapMs);    const samePic = state.hasKept && hamKept != null && hamKept < HAM_SAME; // 和上一张留住的几乎一样
+    const strongCooling = state.lastStrongAt > 0 && (now - state.lastStrongAt) < STRONG_GAP;
+
+    let keep = false;
+    let why = '';
+    if (first) { keep = true; why = 'first'; }
+    else if (flat) { keep = false; why = 'flat'; }
+    // 2026-11-29（狗修金定的 ①）：**结构上就是同一张图时，连「切镜必留」也不放行**。
+    // 实测 4K 原片 01:15 与 01:15.4 那两格：闪白把变化量顶到爆表判成 strong，
+    // 可画面几乎没变 —— 结果同一张脸连拍两张，最扎眼的就是这种。
+    // 只有兜底例外：画面真冻住二十秒，总得留一格（forced）。
+    else if (samePic && !forced) { keep = false; why = 'same'; }
+    // 强变化**绕过最小间隔**：切镜是真的，离上一帧多近都得放（狗修金 2026-11-27）。
+    else if (strong && !strongCooling) { keep = true; why = 'strong'; }
+    else if (forced) { keep = true; why = 'force'; }
+    // 结构上就是同一张图 —— 时间闸换成内容闸，这一步以前由 min-gap 顶着
+    else if (samePic) { keep = false; why = 'same'; }
+    // 背景没动、又不是强变化 = 同一镜头里的小动静（旧的背景闸，现在只在这个位置生效）
+    else if (!bgMoved) { keep = false; why = 'bg'; }
+    else if (tooSoon) { keep = false; why = 'tooSoon'; }
+    else if (diff >= threshold) { keep = true; why = 'cut'; }
+    else { keep = false; why = 'low'; }
+    // ── B 版②：空档上限（唯一「必须留」的闸）──────────────────────────────
+    // 「删两张放一张」，但有两个前提：
+    //   ① **不能是同一张图**（真同一张再放就是重复格，那正是背景闸当初要解决的问题）；
+    //   ② 2026-11-28 补：**画面得真的动过**（背景带动了，或者变化本身就过阈值）。
+    //      原来只看跳数，于是在快剪档里（0.4 秒一跳）会硬塞格子：实测芙莉莲 5:00 那段，
+    //      322.8s 和 324.1s 两格是拿 skipcap 硬塞进去的，背景带只动了 0.01 —— 全片最像「凑数」的就是这种。
+    //      快剪档本身扫描就密，空档再长也有兜底间隔（forceGap）接着，不需要它来填。
+    if (!keep && !flat && !samePic && state.skipRun >= MAX_SKIP
+        && (bgMoved || diff >= threshold)
+        && (!state.lastKeepAt || (now - state.lastKeepAt) >= Math.max(HARD_MIN, state.mode === 'fast' ? FMIN_GAP : minGapMs))) {
+      keep = true; why = 'skipcap';
+    }
 
     // ③b 窗口内挑最强：这一跳被 min-gap 拦下，但它比待定的那张强得多 → 换掉待定的内容。
     //     不算"留帧"（不另占格子、不动 lastKeepAt），只是让这一格放得更值。
@@ -542,10 +1018,24 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
       if (state.swapPending(v, t, diff)) swappedNow = state.pending.swapped;
     }
 
-    if (!keep) return { t, diff: +diff.toFixed(2), kept: false, flat, subStrip, spike: loud ? loud.spike : 0, swapped: swappedNow, paused: v.paused, ended: v.ended };
+    // why 已经在上面判定时算好了：first / strong / force / cut / skipcap 是「留」，
+    // flat / same / bg / tooSoon / low 是「没留」。分类不清就没法判断是谁在删图。
+    const gapSec = state.lastKeepAt ? Math.round(((now - state.lastKeepAt) / 1000) * 10) / 10 : null;
+    if (!keep) {
+      state.skipRun += 1;
+      if (state.skipRun > state.maxSkipRun) state.maxSkipRun = state.skipRun;
+      return { t, diff: +diff.toFixed(2), diffBg: +diffBg.toFixed(2), dAll: +diffAll.toFixed(2), dTop: +dTop.toFixed(2), dSub: +dSub.toFixed(2), bgTop: +bgTop.toFixed(2), mode: state.mode, br: +mL.toFixed(1), conc, ham: hamKept, hamPrev, kept: false, why, strong, samePic, skipRun: state.skipRun, gapSec, flat, subStrips, subChanges: state.subChanges || 0, spike: loud ? loud.spike : 0, swapped: swappedNow, paused: v.paused, ended: v.ended };
+    }
     state.lastKeepAt = now;
+    state.skipRun = 0;
+    if (why === 'strong') state.lastStrongAt = now;
+    // 参照物换成「这一张」。pick-best 之后如果这一格被更强的帧换掉，参照会差一帧 ——
+    // 这是纯记账版的已知误差（测量用，不参与判定），B 版正式做的时候要在 swapPending 里一起更新。
+    state.lastKeptLum = lum;
+    state.lastKeptHash = hash;
+    state.hasKept = true;
 
-    const out = { t, diff: +diff.toFixed(2), kept: true, cut: diff >= threshold, forced, loudHit, subStrip, spike: loud ? loud.spike : 0, swapped: swappedNow, paused: v.paused, ended: v.ended };
+    const out = { t, diff: +diff.toFixed(2), diffBg: +diffBg.toFixed(2), dAll: +diffAll.toFixed(2), dTop: +dTop.toFixed(2), dSub: +dSub.toFixed(2), bgTop: +bgTop.toFixed(2), mode: state.mode, br: +mL.toFixed(1), conc, ham: hamKept, hamPrev, kept: true, why, strong, samePic, gapSec, skipRun: 0, flat, cut: diff >= threshold, forced, loudHit, subStrips, subChanges: state.subChanges || 0, spike: loud ? loud.spike : 0, swapped: swappedNow, paused: v.paused, ended: v.ended };
 
     if (!PICK_BEST) {
       // 老行为：这一帧直接进格子（先过一遍待定，代码路径只有一条，别养两份逻辑）
@@ -727,7 +1217,20 @@ async function connect() {
 
 function saveGrid(dir, bv, tag, url, times, partial, gc, gr, cwid, chei, repacked) {
   try {
-    const file = path.join(dir, `grid-${bv}-${tag}-${Date.now()}.jpg`);
+    // 2026-11-28 狗修金：文件名里的时间要能直接读。
+    // 原来是 `grid-<bv>-<tag>-<epoch毫秒>.jpg`，一眼看不出是几点，想对着时间戳检查得逐个换算。
+    // 现在用本地时间：`grid-<bv>-<tag>-20261128-161234.jpg`。同一秒撞名就加 -1/-2。
+    const pad = (n) => String(n).padStart(2, '0')
+    const stamp = (ms) => {
+      const d = new Date(ms)
+      return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+    }
+    const now = Date.now()
+    // 时间放在 tag **前面**：目录按文件名排序时就等于按时间排序（tag 是序号，只在同一秒内分先后）。
+    let file = path.join(dir, `grid-${bv}-${stamp(now)}-${tag}.jpg`)
+    for (let n = 1; fs.existsSync(file) && n < 100; n += 1) {
+      file = path.join(dir, `grid-${bv}-${stamp(now)}-${tag}-${n}.jpg`)
+    }
     fs.writeFileSync(file, Buffer.from(String(url).split(',')[1], 'base64'));
     const cc = Math.max(1, Number(gc) || cols), rr = Math.max(1, Number(gr) || rows);
     const cwi = Math.max(1, Number(cwid) || CELL_W), chi = Math.max(1, Number(chei) || CELL_H);
@@ -753,19 +1256,50 @@ function saveStrip(dir, bv, strip) {
 }
 
 (async () => {
-  const startedAt = Date.now();
+  let startedAt = Date.now();
   const helpers = PAGE_HELPERS(cols, perGrid, CELL_W, CELL_H, SUB_OCR ? subGapMs : 0, PAGE_CFG);
   const result = {
     ok: false, bv: '', from: 0, to: 0, ended: false,
     scanned: 0, kept: 0, frames: 0, grids: [], subtitles: [], strips: 0, note: '',
     swaps: 0, gridSizes: {},
+    why: {},          // 2026-11-27：每跳的「为什么留 / 为什么没留」按原因计数
+    maxSkipRun: 0,    // 最长连续跳过几跳（空档上限要盯的就是这个数）
+    bgSamples: [],   // 探测用：每跳的「全图变化 vs 背景带变化」，看这两条能不能分开快剪和静对话
+    subChanges: 0,   // 2026-11-29：页面数出来的「字幕变了几次」，用来跟采信句数对账
   };
+
+  // 调试用：--dm-only 只取弹幕不抓帧（不需要播放窗）。验证过滤/抽样时用。
+  if (process.argv.includes('--dm-only')) {
+    const bvId = wantBv || String(arg('bv', '') || '');
+    const dmF = Number(arg('from', 0)) || 0;
+    const dmT = Number(arg('to', 0)) || (dmF + 240);
+    const cid = await biliCidFor(bvId);
+    const all = cid ? await fetchDanmaku(cid) : [];
+    const picked = pickDanmaku(all.filter((x) => x.t >= dmF && x.t <= dmT), dmF, dmT, DM_MAX);
+    console.log(JSON.stringify({ ok: !!cid, bv: bvId, cid, total: all.length, window: [dmF, dmT], picked: picked.length, items: picked }));
+    return;
+  }
 
   let c = null;
   try { c = await connect(); } catch (e) { result.note = e?.message ?? String(e); }
   if (!c) {
     result.note = result.note || `没有可用的播放页（CDP ${PORT} 上找不到 B 站视频标签）`;
     return emit(result);
+  }
+
+  // ── 测试用：--from 先把片子跳到指定秒并放起来，等它真的在动再开始计时 ──────
+  // 不设就照旧从当前位置开始。没有它的话，起点会随调用方的等待时间漂移——
+  // 实测同一段两次跑出 6 帧 vs 5 帧，那样根本没法当回归基准。
+  const FROM = Number(arg('from', NaN));
+  if (Number.isFinite(FROM) && FROM >= 0) {
+    await c.eval(`(() => { const v = document.querySelector('video'); if (!v) return 'no-video'; v.currentTime = ${FROM}; const p = v.play(); if (p && p.catch) p.catch(() => {}); return 'ok'; })()`, 8000);
+    for (let i = 0; i < 60; i += 1) {
+      await sleep(200);
+      const st = await c.eval('(() => { const v = document.querySelector("video"); return v ? { t: +v.currentTime.toFixed(2), paused: v.paused, w: v.videoWidth } : null; })()', 4000);
+      const s = st && st.value;
+      if (s && !s.paused && s.w > 0 && s.t >= FROM + 0.1) break;
+    }
+    startedAt = Date.now();   // 计时从真正就绪那一下开始，seek 的耗时不算进 seconds
   }
 
   let prep = await c.eval(helpers, 8000);
@@ -817,12 +1351,25 @@ function saveStrip(dir, bv, strip) {
   const forceGapMs = forceGapSec * 1000;
   const stripFiles = [];
   let fails = 0, skips = 0, pausedSince = 0, lastResumeAt = 0;
-  let cuts = 0, forces = 0, maxSpike = 0, swaps = 0, keptBytes = 0, lastMode = 'base';
+  let cuts = 0, forces = 0, maxSpike = 0, swaps = 0, keptBytes = 0, lastMode = 'base', fastTicks = 0;
   const loudTimes = [];
 
   while (Date.now() < deadline) {
     touchHeartbeat(result.bv);
     const g = await c.eval(`window.__fishEye ? window.__fishEye.tick(${th}, ${forceGapMs}, ${loudSpike}, ${minGapMs}) : { error: "helpers-gone" }`, 12000);
+
+    // 探测：把每跳的「全图变化 / 背景带变化 / 集中度 / 结构距离 / 留没留 / 为什么」记下来。
+    // 2026-11-27：上限 80 → 2000。80 连 12 秒 @0.2 秒扫（60 跳）都够呛，全片扫一遍更是必溢出，
+    // 一溢出就正好丢掉最想知道的那段尾巴。2000 条大约 250KB JSON，基准文件不差这点体积。
+    if (g.value && g.value.diffBg != null && result.bgSamples.length < 2000) {
+      result.bgSamples.push({
+        t: +Number(g.value.t).toFixed(1), d: g.value.diff, bg: g.value.diffBg, br: g.value.br,
+        conc: g.value.conc, ham: g.value.ham, f: !!g.value.flat, k: !!g.value.kept,
+        w: g.value.why, sr: g.value.skipRun, gap: g.value.gapSec,
+        // 2026-11-28：字幕带诊断（只记数）
+        dt: g.value.dTop, ds: g.value.dSub, bt: g.value.bgTop, m: g.value.mode,
+      });
+    }
 
     if (g.err || g.value?.error) {
       fails += 1;
@@ -861,12 +1408,24 @@ function saveStrip(dir, bv, strip) {
       fails = 0; skips = 0; pausedSince = 0;
       result.scanned += 1;
       // 字幕条和画面格是两条线：不管这帧留不留画面，字幕变了都要收
-      if (g.value.subStrip) {
-        const savedStrip = saveStrip(dir, result.bv, g.value.subStrip);
-        if (savedStrip) stripFiles.push(savedStrip);
+      // （2026-11-29：一次可能交回好几张 —— 字幕自己按 300ms 采样，比抓帧密）
+      if (Array.isArray(g.value.subStrips) && g.value.subStrips.length) {
+        for (const one of g.value.subStrips) {
+          const savedStrip = saveStrip(dir, result.bv, one);
+          if (savedStrip) stripFiles.push(savedStrip);
+        }
+      }
+      // 页面那边数着「字幕变了几次」——这是「应该有多少句」的估计，结算时跟采信的句数对账。
+      if (typeof g.value.subChanges === 'number' && g.value.subChanges > result.subChanges) {
+        result.subChanges = g.value.subChanges;
       }
       if (typeof g.value.spike === 'number' && g.value.spike > maxSpike) maxSpike = g.value.spike;
       result.to = g.value.t;
+      // 记账（2026-11-27）：留没留都数一遍，按原因分。查「是谁在删图」就靠这张表。
+      if (g.value.why) result.why[g.value.why] = (result.why[g.value.why] || 0) + 1;
+      // 2026-11-28：快剪跳数（诊断「快剪到底有没有被触发」就看这个跟 why 里的 strong 对得上对不上）
+      if (g.value.mode === 'fast') fastTicks += 1;
+      if (typeof g.value.skipRun === 'number' && g.value.skipRun > result.maxSkipRun) result.maxSkipRun = g.value.skipRun;
       if (g.value.committed && g.value.committed.mode) lastMode = g.value.committed.mode;
       if (g.value.swapped) swaps += 1;   // 窗口内换帧不一定伴随"留帧"，得单独数
       if (g.value.kept) {
@@ -895,8 +1454,12 @@ function saveStrip(dir, bv, strip) {
 
     const remain = deadline - Date.now();
     if (remain <= 0) break;
-    // 快剪时催一催：0.2 秒一跳（实测拿到 ~0.44 秒），慢片还是按参数文件的 scan。
-    const beat = lastMode === 'fast' ? FAST_SCAN_MS : scanSec * 1000;
+    // 快剪时催一催：0.4 秒一跳（实测拿到 ~0.44 秒），慢片还是按参数文件的 scan。
+    // 2026-11-28：档位改成看**这一跳**报回来的 mode，而不是上一次拼满图时的档位 ——
+    // 以前刚切到快剪，node 还要等下一张图拼满（慢档下要 20 多秒）才提速，等于快剪白判。
+    const tickMode = g.value && g.value.mode ? g.value.mode : lastMode;
+    lastMode = tickMode;
+    const beat = tickMode === 'fast' ? FAST_SCAN_MS : scanSec * 1000;
     await sleep(Math.min(beat, remain));
   }
 
@@ -948,14 +1511,44 @@ function saveStrip(dir, bv, strip) {
         conf: Number(row?.conf) || 0,
       }))
       .filter((row) => row.text && row.conf >= subConf && /[\u4e00-\u9fa5A-Za-z0-9]/.test(row.text));
-    // 同一句连着出现只留第一条：字幕常停 1~2 秒，会被裁两次
+    // 同一句连着出现只留一条：字幕常停 1~2 秒，会被裁好几次。
+    // 2026-11-29 改：**不再要求一字不差**。同一句被 OCR 两遍常差一两个错字
+    // （实测「官力相当的對手」/「官力相富的對手」会当成两句留下），
+    // 现在按「长度接近 + 八成字同位相同」判重复，留置信度高的那条。
+    const norm = (s) => String(s).replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+    const similar = (a, b) => {
+      if (!a || !b) return false;
+      if (a === b) return true;
+      if (Math.abs(a.length - b.length) > 3) return false;
+      let same = 0;
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i += 1) if (a[i] === b[i]) same += 1;
+      return same / Math.max(a.length, b.length) >= 0.8;
+    };
     const dedup = [];
     for (const row of good) {
       const last = dedup[dedup.length - 1];
-      if (last && row.text === last.text) continue;
+      if (last && (row.text === last.text || similar(norm(row.text), norm(last.text)))) {
+        if (row.conf > last.conf) dedup[dedup.length - 1] = { ...row, t: last.t };   // 留更准的那条，时间沿用第一次
+        continue;
+      }
       dedup.push(row);
     }
     result.subtitles = dedup;
+    // ── 字幕对账（2026-11-29，狗修金：「偶尔缺一句我也不知道，除非特地去看字幕文件」）──
+    // 页面数着「字幕变了几次」，这里拿它跟「真正认出来的句数」对账：
+    // 差出来的就是**这一次漏掉的句子**，直接写进 note，她/他不用去翻文件也能看见。
+    // 只在差得明显时提示（差 1 句以内算正常抖动：淡入淡出、同一句换行都会被多数一次）。
+    result.subChanges = Number(result.subChanges) || 0;
+    const missed = Math.max(0, result.subChanges - dedup.length);
+    if (SUB_OCR && result.subChanges >= 4 && missed >= 2) {
+      const rate = Math.round(((dedup.length / result.subChanges) * 100));
+      result.subAudit = { changes: result.subChanges, lines: dedup.length, missed };
+      const tip = `字幕对账：这一段抓到 ${result.subChanges} 次「像字幕」的画面，认出来 ${dedup.length} 句（${rate}%）。`
+        + `差的 ${missed} 处多半是闪白/火花被当成字幕，也可能真漏了句子——别拿字幕当完整台词，拿不准的地方看画面。`;
+      result.note = result.note ? `${result.note}｜${tip}` : tip;
+      log(tip);
+    }
     result.strips = stripFiles.length;
     result.ocrMs = Date.now() - ocrStart;
     log(`OCR ${stripFiles.length} 条 → 采信 ${dedup.length} 句（${result.ocrMs}ms）`);
@@ -969,8 +1562,30 @@ function saveStrip(dir, bv, strip) {
   result.cuts = cuts;
   result.forces = forces;
   result.swaps = swaps;
+  result.fastTicks = fastTicks;
   result.loud = loudTimes.slice(0, 30);
   result.maxSpike = +maxSpike.toFixed(2);
+
+  // ── 弹幕：这一批跑完顺手拉一次（不烧画面；落后 DM_LAG 秒，防剧透）──────────
+  // 放在 note 之前：拿不到就当没有，绝不因为弹幕影响画面。
+  if (DM_ON) {
+    try {
+      const cid = await biliCidFor(result.bv);
+      const dmTo = Math.floor(result.to - DM_LAG);
+      const dmFrom = Math.max(Math.floor(result.from), dmTo - 240);   // 最多往回看 4 分钟
+      if (cid && dmTo - dmFrom >= 20) {
+        const all = await fetchDanmaku(cid);
+        const picked = pickDanmaku(all.filter((x) => x.t >= dmFrom && x.t <= dmTo), dmFrom, dmTo, DM_MAX);
+        result.danmaku = { from: dmFrom, to: dmTo, total: all.length, items: picked };
+        log(`弹幕 ${all.length} 条 → 采 ${picked.length} 条（${dmFrom}~${dmTo}s）`);
+      } else {
+        result.danmaku = { skipped: cid ? `这段太短（${dmTo - dmFrom}s），不取弹幕` : '拿不到 cid（番剧/VIP 可能受限）' };
+      }
+    } catch (e) {
+      result.danmaku = { skipped: `弹幕没取到：${e?.message ?? e}` };
+    }
+  }
+
   if (!result.note) {
     const subNote = result.subtitles.length ? `，字幕 ${result.subtitles.length} 句` : '';
     const sizes = Object.entries(result.gridSizes).map(([k, v]) => `${k}×${v}`).join(' ');
@@ -990,4 +1605,6 @@ function emit(r) {
     console.log(`  ${g.file}  ${ts}`);
   }
   if (!r.ok && r.note) process.exitCode = 1;
+  const whyLine = Object.entries(r.why || {}).map(([k, v]) => `${k}=${v}`).join(' ');
+  if (whyLine) console.log(`  为什么：${whyLine}｜最长空档 ${r.maxSkipRun || 0} 跳`);
 }
