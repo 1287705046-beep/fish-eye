@@ -12,8 +12,21 @@ window.__ModuleLoader__.load({
     const { useEffect, useRef, useState } = React;
 
     const API = '/fish-eye/api';
-    const NAMES = { scan: '抓取间隔', th: '运动捕捉', forceGap: '兜底间隔', maxGrids: '每批张数' };
-    const ORDER = ['scan', 'th', 'forceGap', 'maxGrids'];
+    const NAMES = {
+      scan: '抓取间隔', th: '运动捕捉', bgMove: '背景门槛',
+      minGap: '最小间隔', fastMinGap: '快剪间隔', fastScan: '快剪扫描',
+      forceGap: '兜底间隔', maxGrids: '每批张数',
+      fastHold: '快剪持续', cutSpike: '切镜判据', hamSame: '同图容忍',
+      strongGap: '切镜冷却', maxSkip: '空档上限', hardMin: '空档最小间隔',
+    };
+    // 分组：先调节奏（她看得多密），再调判据（什么算变化），最后是去重和兜底。
+    // 以前是一排平铺，谁管谁看不出来；分完组一眼就知道该动哪一块。
+    const SECTIONS = [
+      { title: '节奏', note: '一秒钟看几次、一张图装多久的画面 —— 直接决定她收到多少格、花多少 token。', keys: ['scan', 'forceGap', 'maxGrids'] },
+      { title: '什么算「变化」', note: '这两个数决定哪一帧值得留。比的是画面**上半幅**，底部烧进去的字幕不参与。', keys: ['th', 'bgMove'] },
+      { title: '快剪', note: '出现切镜或大变化时临时加密：先触发，再保持一小段，然后自动退回慢档。', keys: ['fastHold', 'fastScan', 'fastMinGap', 'minGap'] },
+      { title: '去重与兜底', note: '删重复、留空档、别连拍 —— 调这几个数就是在「不漏」和「别重复」之间找平衡。', keys: ['cutSpike', 'strongGap', 'hamSame', 'maxSkip', 'hardMin'] },
+    ];
 
     // 只用宿主的主题 token，不写死颜色 —— 换主题、切明暗都跟着走。
     const BORDER = '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.25))';
@@ -21,9 +34,17 @@ window.__ModuleLoader__.load({
 
     function format(key, value) {
       const number = Number(value);
-      if (key === 'scan') return `${number.toFixed(1)} 秒`;
+      if (key === 'scan' || key === 'fastScan' || key === 'fastHold' || key === 'strongGap' || key === 'hardMin') {
+        if (key === 'fastScan') return `${number.toFixed(1)} 秒 · 最快 ${Math.round(1 / number)} 帧/秒`;
+        if (key === 'fastHold') return number === 0 ? '不加密' : `${number.toFixed(1)} 秒`;
+        return `${number.toFixed(1)} 秒`;
+      }
       if (key === 'th') return `${number} · ${number <= 12 ? '灵敏' : number <= 28 ? '正常' : '迟钝'}`;
+      if (key === 'bgMove') return number === 0 ? '关' : `${number} · ${number <= 3 ? '严（只认真换镜头）' : number <= 8 ? '正常' : '松（暗场景也不漏）'}`;
+      if (key === 'minGap' || key === 'fastMinGap') return number === 0 ? '0 · 不设限' : `${number} 秒`;
       if (key === 'forceGap') return `${number} 秒`;
+      if (key === 'cutSpike') return `${number.toFixed(1)} 倍`;
+      if (key === 'hamSame') return `${number} / 64`;
       return `${number} 张`;
     }
 
@@ -81,16 +102,18 @@ window.__ModuleLoader__.load({
 
       const row = (key) => {
         const range = state.range?.[key] ?? [0, 100];
-        const step = key === 'scan' ? 0.1 : 1;
+        // 0.1 步长的几项：秒级 / 倍数（cutSpike）。其余（张数、结构位、阈值）按 1 走。
+        const TENTH = new Set(['scan', 'minGap', 'fastMinGap', 'fastScan', 'fastHold', 'strongGap', 'hardMin', 'cutSpike']);
+        const step = TENTH.has(key) ? 0.1 : 1;
         return h('div', { key, style: card({ marginTop: '10px' }) },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '12px' } },
-            h('span', { style: { fontWeight: 500 } }, NAMES[key]),
+            h('span', { style: { fontWeight: 500 } }, NAMES[key] || key),
             h('span', { style: { fontSize: '12px', opacity: 0.8 } }, format(key, state.tuning[key]))),
           h('input', {
             type: 'range',
             min: range[0], max: range[1], step,
             value: state.tuning[key],
-            'aria-label': NAMES[key],
+            'aria-label': NAMES[key] || key,
             style: { width: '100%', marginTop: '6px' },
             onChange: (e) => change(key, Number(e.target.value)),
           }),
@@ -102,11 +125,14 @@ window.__ModuleLoader__.load({
         h('div', { style: card() },
           h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '陪看参数'),
           h('div', { style: { fontSize: '12px', lineHeight: 1.65, opacity: 0.75 } },
-            '她看视频时抓帧的节奏。拖动就存，下一批抓帧立刻按新值走 —— 不用等她正在看片，也不用重启。',
-            '播放器左侧那块面板和这里是同一份。'),
+            '她看视频时抓帧的节奏和判据。拖动就存，下一批抓帧立刻按新值走 —— 不用等她正在看片，也不用重启。',
+            '播放器左侧那块面板和这里是同一份（那边只放了最常动的四个，两边改的是同一个文件）。'),
           h('div', { style: { fontSize: '11.5px', opacity: 0.55, marginTop: '4px', wordBreak: 'break-all' } },
             `文件：${state.file || '—'}`)),
-        ORDER.map(row),
+        SECTIONS.map((section) => h('div', { key: section.title, style: { marginTop: '18px' } },
+          h('div', { style: { fontWeight: 600, fontSize: '13px' } }, section.title),
+          h('div', { style: { fontSize: '11.5px', lineHeight: 1.6, opacity: 0.6, marginTop: '2px' } }, section.note),
+          section.keys.map(row))),
         h('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginTop: '12px' } },
           h('button', {
             type: 'button',
