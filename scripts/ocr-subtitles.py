@@ -27,13 +27,19 @@ import time
 
 
 def shrink(path: str) -> str:
-    """宽超过 600 就缩下来。返回临时路径（或原路径）。"""
+    """宽超过 1400 才缩。返回临时路径（或原路径）。
+
+    2026-11-29 改：原来宽过 600 就缩到 600 —— 实测这一步才是错字大户。
+    字幕条本来就窄（裁紧后常在 900~1400），缩到 600 等于把每个字压到十几像素：
+    同一句「魔力探知中断了」缩到 600 读成「廣魔力探知中断了銀 [0.79]」，
+    不缩则「魔力探知中断了 [0.97]」。所以上限放到 1400，基本不再干预。
+    """
     try:
         from PIL import Image
         img = Image.open(path)
-        if img.width > 600:
-            ratio = 600 / img.width
-            img = img.resize((600, max(1, int(img.height * ratio))), Image.LANCZOS)
+        if img.width > 1400:
+            ratio = 1400 / img.width
+            img = img.resize((1400, max(1, int(img.height * ratio))), Image.LANCZOS)
             small = path + ".small.png"
             img.save(small)
             return small
@@ -93,6 +99,30 @@ def main() -> None:
             small = shrink(path)
             result, _elapsed = engine(small)
             text, conf = parse(result)
+            # 2026-11-29：**认不出来就换个姿势再认一次**。
+            # 实测同一条字幕：原样 0.87 认成乱码，放大 1.6 倍 + 拉对比度之后能到 0.94。
+            # 只在第一次空/低分时才走这一遍，代价只落在失败的那几张上。
+            if len(text.strip()) < 2 or conf < 0.6:
+                alt = None
+                try:
+                    from PIL import Image, ImageOps
+                    img = Image.open(path).convert("L")
+                    img = ImageOps.autocontrast(img)
+                    img = img.resize((int(img.width * 1.6), int(img.height * 1.6)), Image.LANCZOS)
+                    alt = path + ".alt.png"
+                    img.save(alt)
+                    result2, _ = engine(alt)
+                    text2, conf2 = parse(result2)
+                    if len(text2.strip()) >= 2 and conf2 > conf:
+                        text, conf = text2, conf2
+                except Exception:
+                    pass
+                finally:
+                    if alt:
+                        try:
+                            os.remove(alt)
+                        except Exception:
+                            pass
             out.append({
                 "t": t,
                 "text": text.strip(),
