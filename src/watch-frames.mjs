@@ -36,6 +36,45 @@ import { readTuning } from './tuning.mjs';
 /** 仓库根（scripts/ 就在它下面）。Node ≥22 才有 import.meta.dirname。 */
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const TUNING = readTuning();
+// ── 狂暴模式（2026-11-29 定：就是那个「冲刺」按钮的底子）─────────────────
+// 参数文件里 rushArmed = true 时，这一次把所有闸门一起放开；跑完立刻落回 false ——
+// 「播一次就自动关」靠这一条实现，不需要谁去点第二次。
+// 开关由播放器面板和设置页两边写同一个文件（~/.dsh/see-now/watch-tuning.json）。
+const RUSH_FILE = process.env.FISH_EYE_TUNING
+  || path.join(os.homedir(), '.dsh', 'see-now', 'watch-tuning.json');
+function rushArmedOnDisk() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(RUSH_FILE, 'utf8'));
+    return !!(raw && raw.rushArmed);
+  } catch { return false; }
+}
+const RUSH = Number(arg('rush', 0)) !== 0 || rushArmedOnDisk();
+// 放开哪几道：2026-11-29 实测（作画MAD 120~180 秒，60 秒一批）
+//   默认闸门      → 47 帧 / 762KB
+//   放开闸门      → 124 帧 / 2.28MB
+// 再把格子缩到 540p（320×180），字节掉四成，一批能覆盖更长。
+// 2026-11-30 第二次调（**「狂暴模式就是得狂，还管什么钱」**）：
+//   实测中村豊 MAD 39 秒只留住 107 帧（2.74 帧/秒），而扫描是 10 次/秒 —— 七成被留帧闸删掉。
+//   卡在两处：① minGap 0.5 秒 = 慢档 2 帧/秒的地板；② 快档进不去（要中位 diff ≥ 35 或相对
+//   基线突涨 2.5 倍，持续高速的片子两条都够不着）。所以这里：
+//     minGap 0.5 → 0.2（和快档地板一样，5 帧/秒）
+//     th 15 → 8（内容闸也放开；同一张图那道 samePic 还在，重复格照样删）
+//     bgMove → 0（关掉「背景没动就不留」—— 狂暴本来就是给一直在动的内容用的）
+//     强制快档 + 不设字节上限（见下面 ADAPT_FORCE / MAX_BYTES）
+if (RUSH) Object.assign(TUNING, {
+  fastMinGap: 0.2, strongGap: 0.1, minGap: 0.2, maxGrids: 0, th: 8, bgMove: 0,
+});
+function disarmRush(note) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(RUSH_FILE, 'utf8')) || {};
+    if (!raw.rushArmed) return;
+    raw.rushArmed = false;
+    raw.rushLastAt = Date.now();
+    if (note) raw.rushNote = String(note).slice(0, 120);
+    fs.writeFileSync(RUSH_FILE, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+    log('狂暴模式跑完，已自动关掉');
+  } catch (e) { log(`狂暴开关没落回去：${e?.message ?? e}`); }
+}
 const PORT = Number(process.env.FISH_EYE_CDP_PORT) || 9333;
 const HOME = os.homedir();
 const FRAME_ROOT = process.env.FISH_EYE_FRAME_DIR || path.join(HOME, '.cache', 'fish-eye');
@@ -74,7 +113,7 @@ const loudSpike = Math.max(1.1, Math.min(10, Number(arg('loud-spike', 1.8)) || 1
 // 这个 0 一直被吃掉，看到的现象是「明明传了 0，还是一秒多才一张」。
 // max-grids 的 0（不限制张数）同理被吃成默认值。
 const minGapArg = Number(arg('min-gap', TUNING.minGap));
-// 2026-11-26 狗修金定：区间跟 tuning.mjs 的 TUNING_RANGE 对齐 —— 慢抓 1~10 秒、快剪 0.1~5 秒。
+// 2026-11-26 定：区间跟 tuning.mjs 的 TUNING_RANGE 对齐 —— 慢抓 1~10 秒、快剪 0.1~5 秒。
 // 原来下限是 0、上限 30/10，数值能填到"整段不看"那种没意义的量级。
 const minGapMs = Math.max(1, Math.min(10, Number.isFinite(minGapArg) ? minGapArg : TUNING.minGap)) * 1000; // 两次留帧至少隔多久
 const cols = Math.max(1, Math.min(4, Number(arg('cols', 2)) || 2));           // 每张几列
@@ -93,19 +132,21 @@ const FAST_COLS   = Math.max(1, Math.min(4, Number(arg('fast-cols', 3)) || 3));
 const FAST_ROWS   = Math.max(1, Math.min(4, Number(arg('fast-rows', 2)) || 2));
 const PICK_BEST   = Number(arg('pick-best', 1)) !== 0;
 const BEST_RATIO  = Math.max(1, Math.min(5, Number(arg('best-ratio', 1.5)) || 1.5));
-const ADAPT_FORCE = String(arg('adapt-force', '') || '');    // 测试用：fast / slow
+// 2026-11-30：狂暴模式直接钉死快档 —— 不判档就不会在「从头快到尾」的片子里掉回慢档
+// （中村豊 MAD 实测：判据是中位 diff ≥ 35 / 相对基线突涨 2.5 倍，持续高速的内容两条都不满足）。
+const ADAPT_FORCE = String(arg('adapt-force', RUSH ? 'fast' : '') || '');    // 测试用：fast / slow；狂暴时恒为 fast
 // 快剪时加密度（2026-11-25）：留帧间隔 3s → fast-min-gap（默认 1s）；
 // 扫描节拍 0.6s → fast-scan（默认 0.2s）。实测 node 每跳的往返会被播放器渲染挤，
 // 请求 0.2 秒只能拿到约 0.44 秒/跳，但仍然比 0.62 秒快得多。慢片完全不受影响。
 const fastMinGapArg = Number(arg('fast-min-gap', TUNING.fastMinGap));
-// 2026-11-26 狗修金定：下限 0.2 秒、上限 5 秒。0.2 秒 = 5 帧/秒，已经是扫描节拍的极限；
+// 2026-11-26 定：下限 0.2 秒、上限 5 秒。0.2 秒 = 5 帧/秒，已经是扫描节拍的极限；
 // 再小（0.1 / 0）填了也没用 —— 那一刻根本没扫到新画面，只会让人以为能更密。
 const FAST_MIN_GAP = Math.max(0.2, Math.min(5, Number.isFinite(fastMinGapArg) ? fastMinGapArg : TUNING.fastMinGap)) * 1000;
 // 2026-11-26 加：快剪扫描节拍进参数文件（原来写死 0.2 秒）。这才是"最快能抓多密"的真上限 ——
 // 留帧间隔（fast-min-gap）填得比它小没有意义，那一刻根本没扫到新画面。
 const fastScanArg = Number(arg('fast-scan', TUNING.fastScan));
 const FAST_SCAN_MS = Math.max(100, Math.min(1000, Number.isFinite(fastScanArg) ? fastScanArg : TUNING.fastScan) * 1000);
-// 背景带门槛（2026-11-26 狗修金提的）：静对话里人物在动、背景纹丝不动，
+// 背景带门槛（2026-11-26 提的）：静对话里人物在动、背景纹丝不动，
 // 全图平均会被大片静止背景拉低，同一张脸能拍七遍。实测（芙莉莲 9:51 段）：
 // 跳过的帧 bg 中位 0.63、最大 10.7；真换镜头的帧 bg 最低 13.6 —— 2 这个门槛卡得住。
 // 换镜头时背景必然跟着变，所以它不挡真变化；只挡「镜头没动、人在动」。
@@ -113,7 +154,7 @@ const FAST_SCAN_MS = Math.max(100, Math.min(1000, Number.isFinite(fastScanArg) ?
 // 注意 0 是合法值（=关掉背景门槛），不能用 `|| 默认值`，否则 0 会被悄悄吃掉。
 const bgMoveArg = Number(arg('bg-move', TUNING.bgMove));
 const BG_MOVE = Math.max(0, Math.min(50, Number.isFinite(bgMoveArg) ? bgMoveArg : TUNING.bgMove));
-// ── B 版判据（2026-11-27 狗修金定）─────────────────────────────────────────
+// ── B 版判据（2026-11-27 定）─────────────────────────────────────────
 // 三个新判据，都是为了「该留的没被删」：
 //   cut-spike    切镜判据：这一跳的变化 >= **局部基线**（最近 8 跳的中位）× 这个倍数，才算切镜。
 //                为什么不直接用「th × 倍数」：实测 T03（芙莉莲 12:39 那段）开头 5 秒画面本来就
@@ -124,7 +165,7 @@ const BG_MOVE = Math.max(0, Math.min(50, Number.isFinite(bgMoveArg) ? bgMoveArg 
 //   max-skip     空档上限：连续跳这么多张之后，下一张硬留（但结构没变的不硬留）。
 //   strong-gap   切镜的冷却（毫秒）：再强也不许无限连拍。
 //   hard-min     空档上限硬留时，距上次留帧的最小墙钟间隔（毫秒）。
-// 2026-11-28（狗修金）：这几项以前写死成命令行默认值，设置页/播放器面板上调不到 ——
+// 2026-11-28（）：这几项以前写死成命令行默认值，设置页/播放器面板上调不到 ——
 // 「设置」只覆盖了一半参数，等于调了也不一定有效。现在全部从参数文件取，命令行仍然优先。
 // 单位：参数文件里 strongGap / hardMin 用「秒」（面板上好填），脚本内部用毫秒。
 const cutSpikeArg = Number(arg('cut-spike', TUNING.cutSpike));
@@ -159,7 +200,13 @@ const PAGE_CFG = {
 };
 // 一张图一张图往外送，调用方（模型）用 base64 塞进一条消息里，太大会被静默丢掉而 ok 还是 true。
 // 2.6MB 是实测的安全线（base64 后约 3.5MB）；六格 1920×720 一张约 140KB，到顶约 18 张。
-const MAX_BYTES = Number(process.env.FISH_EYE_MAX_BYTES) > 0 ? Number(process.env.FISH_EYE_MAX_BYTES) : 2_600_000;
+// 2026-11-30：狂暴模式放到 40MB（「狂暴模式就是得狂，还管什么钱」）。
+// 不给「无限」是因为一次 runaway（15 分钟 × 5 帧/秒 = 500 张宫格 ≈ 58MB）会把 MCP 进程撑爆，
+// 那一下不是花不花钱的问题，是整段画面全丢。40MB 已经够狂，真撑不住时也只丢尾巴。
+// 普通档仍然按 2.6MB 收，别把平时的消息撑爆。
+const MAX_BYTES = RUSH
+  ? 40_000_000
+  : (Number(process.env.FISH_EYE_MAX_BYTES) > 0 ? Number(process.env.FISH_EYE_MAX_BYTES) : 2_600_000);
 // ── 字幕条 + OCR（2026-11-24 定稿）─────────────────────────────────────────
 // B站 大量视频的字幕是**烧在画面里**的：没有 <track>、没有 DOM、接口返回 0 条轨。
 // 做法：每 --sub-gap 秒看一眼画面底部，变了就裁一条（反色二值化，白字变黑字白底），
@@ -169,7 +216,7 @@ const MAX_BYTES = Number(process.env.FISH_EYE_MAX_BYTES) > 0 ? Number(process.en
 // 关掉：--sub-ocr 0。装了 OCR 才有文本，没装就只留画面宫格。
 const SUB_OCR = Number(arg('sub-ocr', 1)) !== 0;
 const subGapMs = Math.max(600, Math.min(10000, Number(arg('sub-gap', 1.5)) * 1000 || 1500));
-// 2026-11-29（狗修金：「要不还是降一点？」）：0.9 → 0.8。
+// 2026-11-29（「要不还是降一点？」）：0.9 → 0.8。
 // 改完预处理（灰度反色+裁紧）之后，0.9 会漏掉置信度 0.85~0.89 的真句
 // （实测「我在提防趁這個空檔躲起來的費倫」就是 0.87 被拦），0.8 能收进来，
 // 而这一档里没有出现整句乱码——乱码通常掉到 0.6 以下。
@@ -182,12 +229,25 @@ const subMinGapArg = Number(arg('sub-min-gap', 500));
 const SUB_MIN_GAP_MS = Math.max(200, Math.min(3000, Number.isFinite(subMinGapArg) ? subMinGapArg : 500));
 PAGE_CFG.subPollMs = SUB_POLL_MS;
 PAGE_CFG.subMinGapMs = SUB_MIN_GAP_MS;
+PAGE_CFG.nineCellH = RUSH ? 180 : 243;
+// ── 页面内连续取（2026-11-29 深夜试作，副本）────────────────────────────────
+// 现在 node 每跳来一次 CDP（往返 0.43~0.5 秒），所以最快只有约 2 帧/秒。
+// 这一版把「多久看一次」交给页面自己：页面里 setInterval 连续打分、判定、拼格，
+// node 每隔 1 秒来取一批拼好的格子和记账。往返次数掉一个数量级。
+// 另外 tick 原来有个硬门槛「视频时间差 < 0.3 秒就不算新画面」—— 那是给 node 节拍兜底的，
+// 页面内跑的时候它就是 3.3 帧/秒的天花板，所以要放开（--min-dt）。
+const INPAGE = RUSH ? Number(arg('inpage', 1)) !== 0 : Number(arg('inpage', 0)) !== 0;
+const INPAGE_MS = Math.max(50, Math.min(1000, Number(arg('inpage-ms', 100)) || 100));
+const inpDtArg = Number(arg('min-dt', 0));
+PAGE_CFG.minDtMs = INPAGE
+  ? Math.max(0, Math.min(300, Number.isFinite(inpDtArg) ? inpDtArg : 0))
+  : 300;
 const PY = process.env.FISH_EYE_PYTHON || 'python';
 
 const wantBv = String(arg('bv', '') || '');
 const asJson = process.argv.includes('--json');
 
-// ── 弹幕（2026-11-27 狗修金定，方案 B）────────────────────────────────────
+// ── 弹幕（2026-11-27 定，方案 B）────────────────────────────────────
 // 三条原则：
 //   ① **不烧进画面**。弹幕压上去会挡脸、挡字幕，九格里的小字模型也读不清。它当「字幕」用：
 //      一批跑完顺手拉这一段，过滤抽样之后作为一小段文字附在结果里。
@@ -343,7 +403,8 @@ async function ocrStrips(items) {
 
 // 每格 640×360：实测够看清画面和字幕，整图 2×2 = 1280×720（token 578/张，比 1920×1080 省 53%）。
 // 源视频常常只有 852×480，再往上放大只是白花 token。
-const CELL_W = 640, CELL_H = 360;
+// 狂暴模式用 320×180（九格拼出来 960×540）：字节掉四成，同样 2.6MB 能装更长的片子。
+const CELL_W = RUSH ? 320 : 640, CELL_H = RUSH ? 180 : 360;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (m) => {
@@ -390,6 +451,8 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
   const BCOLS = ${cols}, BROWS = ${Math.max(1, Math.round(perGrid / cols))}, CW = ${cellW}, CH = ${cellH};
   const FCOLS = ${cfg.fastCols}, FROWS = ${cfg.fastRows};
   const NINE = ${cfg.nine ? 1 : 0};   // 两档 3×3 九格（短边 243，整图 1296×729）
+  // 狂暴模式把九格缩到 960×540（每格 320×180）：字节掉四成，同样 2.6MB 能装更长的片子。
+  const NINE_CELL_H = ${Number(cfg.nineCellH) || 243};
   const ADAPT = ${cfg.adapt ? 1 : 0}, ADAPT_MED = ${cfg.adaptMedian}, FORCED = ${JSON.stringify(cfg.force || '')};
   const BGMOVE = ${Number(cfg.bgMove) || 2};   // 背景带变化低于它 = 镜头没换，不算换画面
   // B 版（2026-11-27）：强变化豁免 / 结构去重 / 空档上限
@@ -406,6 +469,9 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
   const SUB_GAP = ${subGapMs};
   // 2026-11-29（③）：字幕采样自己的节拍与最小间隔（毫秒）。不再跟抓帧节拍走。
   const SUB_POLL = ${Number.isFinite(Number(cfg.subPollMs)) ? Number(cfg.subPollMs) : 300};
+  // 2026-11-29（页面内版）：同一段视频至少过这么久才算「新的一跳」。
+  // node 驱动的老路子是 0.3 秒（比往返还慢，纯粹防重复打分）；页面内连续跑时放到 0。
+  const MIN_DT = ${Number.isFinite(Number(cfg.minDtMs)) ? Number(cfg.minDtMs) : 300} / 1000;
   const SUB_MIN_GAP = ${Number.isFinite(Number(cfg.subMinGapMs)) ? Number(cfg.subMinGapMs) : 500};
   // 一句话至少显示这么久才算"字幕"（火星/闪光是不会停的）。2 倍速下字幕只停 0.75~1 秒，400ms 够用。
   const SUB_STABLE = 400;
@@ -527,7 +593,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     return { url: final.toDataURL('image/png'), t: +t.toFixed(1), w: final.width, h: final.height };
   };
 
-  // ── 字幕独立采样（2026-11-29，狗修金选的 ③）──────────────────────────────
+  // ── 字幕独立采样（2026-11-29，选的 ③）──────────────────────────────
   // 原来字幕是**跟抓帧节拍一起看**的：慢档 2.5 秒才看一眼、抓完还要停 1.5 秒。
   // 1x 时一句字幕停 2~3 秒，勉强够；2x 只剩 1~1.5 秒，几乎必然整句漏掉。
   // 实测（4K 原片 60 秒）：26 张条里 9 张有字，最后只采信 2 句。
@@ -551,7 +617,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
         const sy = Math.round(v.videoHeight * 0.80);
         const sh = Math.max(1, Math.round(v.videoHeight * 0.18));
         const sc = state.subCtx;
-        // 2026-11-29①（狗修金选的那个）：**关掉平滑**再缩。
+        // 2026-11-29①（选的那个）：**关掉平滑**再缩。
         // 原来这一缩是把整块平均下去：3 像素粗的白字笔画被邻着一起平均成灰，
         // 于是「字在不在」要看背景脸不脸黑——字幕压在电光/火焰上时，那一格时亮时暗，
         // 指纹一直抖，永远熬不到"稳定"，整句就漏了（实测「施展地獄業火的魔法」就是这么丢的）。
@@ -704,7 +770,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     const nc = NINE ? 3 : (isFast ? FCOLS : BCOLS);
     const nr = NINE ? 3 : (isFast ? FROWS : BROWS);
     // 九格卡在 1296 长边，正好在模型约 1300 的缩放线下面
-    const dim = state.pickCell(NINE ? 243 : 360);
+    const dim = state.pickCell(NINE ? NINE_CELL_H : 360);
     const g = document.createElement('canvas');
     g.width = dim[0] * nc;
     g.height = dim[1] * nr;
@@ -829,7 +895,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     const v = document.querySelector('video');
     if (!v || !v.videoWidth) return { error: 'no-video' };
     const t = +v.currentTime.toFixed(1);
-    if (Math.abs(t - state.lastT) < 0.3) {
+    if (Math.abs(t - state.lastT) < MIN_DT) {
       return { t, skipped: true, paused: v.paused, ended: v.ended };
     }
     state.lastT = t;
@@ -843,7 +909,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     for (let i = 0, j = 0; i < d.length; i += 4, j++) lum[j] = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
     let diff = 0;
     let diffAll = 0;   // 整幅的原始变化量（含底部字幕带），只记账、不参与判定
-    // 背景带（2026-11-26 狗修金提的）：只算画面外围一圈（上下两行 + 左右两列）。
+    // 背景带（2026-11-26 提的）：只算画面外围一圈（上下两行 + 左右两列）。
     // 静对话时人物在中间动、背景几乎不动 → 全图平均被大片静止背景拉低，
     // 于是「同一张脸拍了 7 遍」也能过阈值；外围这一圈不受影响，
     // 换镜头/打戏时它才会跟着变。用来分辨「镜头内人物在动」和「真的换了画面」。
@@ -864,7 +930,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
       diffBg = bgN ? bgSum / bgN : 0;
     }
     // ── 字幕带（2026-11-28 诊断用：**只量，不参与判定**）────────────────────
-    // 狗修金发现「烧在画面里的字幕好像会影响快剪判断」。这里把它单独量出来：
+    // 发现「烧在画面里的字幕好像会影响快剪判断」。这里把它单独量出来：
     //   dTop = 上半幅（18 行里的 0~11 行）的平均变化
     //   dSub = 底部字幕带（12~17 行）的平均变化
     //   bgTop = 背景带，但**刨掉底部那一条**（字幕换句时它整条在变，会把「背景动了」骗出来）
@@ -944,13 +1010,20 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     //   - 或者刚响了一下 = 事件点，留
     //   - 否则按时间兜底；但画面几乎完全没动时，兜底时间拉长 3 倍，别把同一片树叶拍六遍
     //
-    // 2026-11-26（狗修金定）：加一道「背景门槛」（BGMOVE）。
+    // 2026-11-26（定）：加一道「背景门槛」（BGMOVE）。
     // 静对话里人物在动、背景纹丝不动，全图平均会被大片静止背景拉低，于是同一张脸能
     // 拍七遍（实测：5 秒里 7 格是同一个芙莉莲）。现在要求背景带也变了才算换画面——
     // 换镜头时背景必然跟着变，所以不挡真变化，只挡「镜头没动、人在动」。
     // 这样阈值就能放心调低给快剪用，静对话那边由背景门槛拦着。
     const nearlyStill = diff < 0.3;
-    const forceAfter = forceGapMs * (nearlyStill ? 3 : 1);
+    // 2026-11-30 修（看游戏视频时，一张图里 8 格几乎一模一样）：
+    // 那批是 32.7→330.1 秒留 19 帧，其中 02:02 / 03:03 / 04:04 / 05:04 四格同一个画面 ——
+    // 播放器在缓冲里「时钟在走、画面没换」，结构哈希跟上一格差不到 HAM_SAME，
+    // 兜底却还是每 60 秒照留一张，同一张画面把格子填满。
+    // 现在：兜底这张如果结构上跟上一格几乎一样（samePic），要等 5 倍时间才再留一张（60s → 300s）。
+    // 正常剧情/打戏走不到这里（那边是 strong / cut 分支），所以不受影响。
+    const samePicNow = state.hasKept && hamKept != null && hamKept < 18;
+    const forceAfter = forceGapMs * (nearlyStill ? 3 : 1) * (samePicNow ? 5 : 1);
     const forced = (now - state.lastKeepAt) >= forceAfter;
     const bgMoved = first || diffBg >= BGMOVE;   // 背景动了 = 真的换了画面
     // 音量只记录、不抓帧：一声爆炸不该多塞一张图，看片的人会被莫名叫醒
@@ -965,7 +1038,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     })();
     const spike = baseMed > 0.01 ? diff / baseMed : 99;
     const strong = diff >= threshold && prevDiffs.length >= 4 && spike >= CUT_SPIKE;  // 切镜：相对局部基线突跳
-    // ── 快剪：切镜当场触发、保持一小段（2026-11-28，狗修金）────────────────
+    // ── 快剪：切镜当场触发、保持一小段（2026-11-28，）────────────────
     // 原话：「镜头快速旋转拉扯那段明明该触发快剪，却只留了三张」。
     // 实测（BV1hyWF61EnQ 03:44）：那一跳 d=206（阈值 19），当时却还在慢档 ——
     // 2.5 秒才看一眼，四秒的旋转只捞到 2 张。原因不是判据不灵，是**档位只在拼满一张时重判**，
@@ -976,19 +1049,19 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     if (hot) state.fastUntil = now + FAST_HOLD;
     // 档位每跳重判：以前只在拼满一张时判，档位永远慢半拍（node 的扫描节拍也跟着慢半拍）
     state.mode = state.chooseMode();
-    const tooSoon = state.lastKeepAt > 0 && (now - state.lastKeepAt) < (state.mode === 'fast' ? FMIN_GAP : minGapMs);    const samePic = state.hasKept && hamKept != null && hamKept < HAM_SAME; // 和上一张留住的几乎一样
+    const tooSoon = state.lastKeepAt > 0 && (now - state.lastKeepAt) < (state.mode === 'fast' ? FMIN_GAP : minGapMs);    const samePic = samePicNow; // 和上一张留住的几乎一样（上面算过，兜底间隔也用它）
     const strongCooling = state.lastStrongAt > 0 && (now - state.lastStrongAt) < STRONG_GAP;
 
     let keep = false;
     let why = '';
     if (first) { keep = true; why = 'first'; }
     else if (flat) { keep = false; why = 'flat'; }
-    // 2026-11-29（狗修金定的 ①）：**结构上就是同一张图时，连「切镜必留」也不放行**。
+    // 2026-11-29（定的 ①）：**结构上就是同一张图时，连「切镜必留」也不放行**。
     // 实测 4K 原片 01:15 与 01:15.4 那两格：闪白把变化量顶到爆表判成 strong，
     // 可画面几乎没变 —— 结果同一张脸连拍两张，最扎眼的就是这种。
     // 只有兜底例外：画面真冻住二十秒，总得留一格（forced）。
     else if (samePic && !forced) { keep = false; why = 'same'; }
-    // 强变化**绕过最小间隔**：切镜是真的，离上一帧多近都得放（狗修金 2026-11-27）。
+    // 强变化**绕过最小间隔**：切镜是真的，离上一帧多近都得放（ 2026-11-27）。
     else if (strong && !strongCooling) { keep = true; why = 'strong'; }
     else if (forced) { keep = true; why = 'force'; }
     // 结构上就是同一张图 —— 时间闸换成内容闸，这一步以前由 min-gap 顶着
@@ -1124,7 +1197,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     return r;
   };
 
-  // ── 跨批接力（2026-11-26 狗修金定：递送原则）────────────────────────────
+  // ── 跨批接力（2026-11-26 定：递送原则）────────────────────────────
   // 一批看不满一张，别把半张当成品送去就完事：把已经抓到的帧交出来存盘，
   // 下一批抓到的新帧填进这些空格里，填满 9 格才出完整图。
   // 中断了、隔一阵子回来还看同一集，都能接着往上填（换片或往回跳才作废）。
@@ -1192,9 +1265,65 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     return state.cur ? state.cur.n : 0;
   };
 
+  // ── 页面内自动节拍（2026-11-29 副本）────────────────────────────────────
+  // node 只负责「开跑 / 每秒来收一次 / 收尾」，中间的打分与判定全在这里。
+  state.autoLog = [];
+  state.autoInfo = { ticks: 0, ms: 0, runs: 0, stopped: 0 };
+  state.autoErr = '';
+  state.auto = (intervalMs, threshold, forceGapMs, loudSpike, minGapMs) => {
+    if (state.autoTimer) return { already: true, intervalMs: state.autoInterval };
+    state.autoInterval = intervalMs;
+    state.autoTimer = setInterval(() => {
+      if (!state.ok) { clearInterval(state.autoTimer); state.autoTimer = 0; state.autoInfo.stopped = Date.now(); return; }
+      const t0 = performance.now();
+      try {
+        const g = state.tick(threshold, forceGapMs, loudSpike, minGapMs);
+        if (g) { g.runAt = Date.now(); state.autoLog.push(g); }
+      } catch (e) {
+        state.autoErr = String((e && e.message) || e);
+      }
+      state.autoInfo.ms += performance.now() - t0;
+      state.autoInfo.runs += 1;
+      if (state.autoLog.length > 3000) state.autoLog.splice(0, state.autoLog.length - 3000);
+    }, intervalMs);
+    return { started: true, intervalMs };
+  };
+  state.autoStop = () => {
+    if (state.autoTimer) { clearInterval(state.autoTimer); state.autoTimer = 0; }
+    return { stopped: true };
+  };
+  // 取一批：把排队的拍平交回 node（node 拿到的是和原来 tick 一模一样的对象）
+  state.drain = () => {
+    const out = state.autoLog;
+    state.autoLog = [];
+    const info = { ...state.autoInfo, err: state.autoErr, intervalMs: state.autoInterval || 0, timer: !!state.autoTimer };
+    return { items: out, info };
+  };
   window.__fishEye = state;
   return { ok: true, reused: false };
 })()`;
+
+// 2026-12-10：番剧的片头跳过点（同日实测确认的关键事实）。
+// B站 打开番剧会把播放位置拨到 OP 结束点（实测第 18 集是 t=88，OP 区间 0–89）、
+// rs=4、画面就绪，然后**暂停**等人点播放。所以起播卡住时把它拨到 OP 之后 + play，
+// 比干等或重载快得多（重载会把鉴权和缓冲全重置）。拿不到就返回 0，不影响主流程。
+async function fetchOpEnd(bv) {
+  const m = /^ep(\d+)$/.exec(String(bv || ''));
+  if (!m) return 0;
+  try {
+    const r = await fetch(`https://api.bilibili.com/pgc/player/web/playurl?ep_id=${m[1]}&qn=32&fnval=1&fourk=0`, {
+      headers: {
+        Referer: `https://www.bilibili.com/bangumi/play/ep${m[1]}`,
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    const j = await r.json();
+    const op = (j?.result?.clip_info_list || []).find((x) => x && x.clipType === 'CLIP_TYPE_OP');
+    const end = Number(op?.end);
+    return Number.isFinite(end) && end > 0 ? end : 0;
+  } catch { return 0; }
+}
 
 async function connect() {
   const list = await fetch(`http://127.0.0.1:${PORT}/json/list`, { signal: AbortSignal.timeout(2000) })
@@ -1217,7 +1346,7 @@ async function connect() {
 
 function saveGrid(dir, bv, tag, url, times, partial, gc, gr, cwid, chei, repacked) {
   try {
-    // 2026-11-28 狗修金：文件名里的时间要能直接读。
+    // 2026-11-28 文件名里的时间要能直接读。
     // 原来是 `grid-<bv>-<tag>-<epoch毫秒>.jpg`，一眼看不出是几点，想对着时间戳检查得逐个换算。
     // 现在用本地时间：`grid-<bv>-<tag>-20261128-161234.jpg`。同一秒撞名就加 -1/-2。
     const pad = (n) => String(n).padStart(2, '0')
@@ -1244,6 +1373,58 @@ function saveGrid(dir, bv, tag, url, times, partial, gc, gr, cwid, chei, repacke
 }
 
 /** 字幕条落盘（PNG，反色二值化过）。抓完统一 OCR，识别后默认删掉。 */
+// ── 观看记录：写给她自己翻的（2026-11-30 「看完的视频打个看完了的标签」）──
+// 放 surfcore/state 下，因为她的 qq_read_state 只认那个目录。
+// 一行一个片；同一个 key（BV 号 / ep 号）只留一行，重看就更新「看到」，
+// 她自己打的「手工：…」标签原样保留。
+const WATCH_NOTE = process.env.FISH_EYE_WATCH_NOTE || path.join(HOME, 'surfcore', 'state', '观看记录.md');
+const WATCH_NOTE_HEAD = [
+  '# 观看记录',
+  '',
+  '> 抓帧脚本每跑完一批自动记一行。同一个片只留一行，「看到」往后更新。',
+  '> 行尾带「手工：」的，是她自己打的标签（看完 / 没看完 / 后段掺片 之类）。',
+  '',
+].join('\n');
+
+function mmss(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function recordWatchNote(r) {
+  try {
+    const key = String(r.bv || 'video');
+    const dur = Number(r.duration) || 0;
+    const seen = Number(r.to) || 0;
+    const pct = dur > 0 ? Math.min(100, Math.round((seen / dur) * 100)) : 0;
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    const status = r.ended ? '播完' : (pct >= 95 ? '看完' : '看到一半');
+    let keepManual = '';
+    let lines = [];
+    try {
+      lines = fs.readFileSync(WATCH_NOTE, 'utf8').split('\n').filter((x) => x.startsWith('- '));
+    } catch { /* 第一次写 */ }
+    const hit = lines.findIndex((x) => x.includes(` · ${key} · `));
+    if (hit >= 0) {
+      const m = lines[hit].match(/·\s*(手工：.*)$/);
+      if (m) keepManual = ` · ${m[1]}`;
+      lines.splice(hit, 1);
+    }
+    const title = String(r.title || '')
+      .replace(/_哔哩哔哩_bilibili$/i, '')
+      .replace(/\s+/g, ' ')
+      .slice(0, 80) || key;
+    const body = `看到 ${mmss(seen)}${dur ? ` / ${mmss(dur)}（${pct}%）` : ''} · ${status}`;
+    lines.unshift(`- ${stamp} · ${title} · ${key} · ${body}${keepManual}`);
+    fs.mkdirSync(path.dirname(WATCH_NOTE), { recursive: true });
+    fs.writeFileSync(WATCH_NOTE, `${WATCH_NOTE_HEAD}${lines.slice(0, 400).join('\n')}\n`, 'utf8');
+  } catch (e) {
+    log(`观看记录没写成：${e?.message ?? e}`);
+  }
+}
+
 function saveStrip(dir, bv, strip) {
   try {
     const file = path.join(dir, `sub-${bv}-${Math.round(strip.t * 10)}-${Date.now()}.png`);
@@ -1293,13 +1474,38 @@ function saveStrip(dir, bv, strip) {
   const FROM = Number(arg('from', NaN));
   if (Number.isFinite(FROM) && FROM >= 0) {
     await c.eval(`(() => { const v = document.querySelector('video'); if (!v) return 'no-video'; v.currentTime = ${FROM}; const p = v.play(); if (p && p.catch) p.catch(() => {}); return 'ok'; })()`, 8000);
-    for (let i = 0; i < 60; i += 1) {
-      await sleep(200);
-      const st = await c.eval('(() => { const v = document.querySelector("video"); return v ? { t: +v.currentTime.toFixed(2), paused: v.paused, w: v.videoWidth } : null; })()', 4000);
+    // 2026-11-29：原来只等 currentTime 往前走（t >= FROM + 0.1）就算就绪，但 seek 刚落地时
+    // 播放器还没解码出这一段的帧，drawImage 拿到的是**上一张冻住的**——实测冷启动（页面刚
+    // 导航过来 / 这段没缓冲过）前 6 秒整段 d=0、br 恒定在 86.7，跑出来的回归基准全废。
+    // 现在多等一条：连续两次采样画面真的变了，才算就绪；30 秒还不动就照常开跑并记 note。
+    const PROBE = '(() => {'
+      + ' const v = document.querySelector("video"); if (!v) return null;'
+      + ' if (!window.__fishEyeWait) { const cn = document.createElement("canvas"); cn.width = 16; cn.height = 16;'
+      + '   window.__fishEyeWait = { cn, cx: cn.getContext("2d", { willReadFrequently: true }) }; }'
+      + ' const { cn, cx } = window.__fishEyeWait;'
+      + ' try { cx.drawImage(v, 0, 0, 16, 16); } catch (e) { return null; }'
+      + ' const px = cx.getImageData(0, 0, 16, 16).data; let sum = 0, hash = 0;'
+      + ' for (let i = 0; i < px.length; i += 4) { const g = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) | 0; sum += g; hash = (hash * 31 + g) | 0; }'
+      + ' return { t: +v.currentTime.toFixed(2), paused: v.paused, w: v.videoWidth, mean: +(sum / 256).toFixed(2), hash };'
+      + '})()';
+    let prevProbe = null;
+    let liveHits = 0;
+    let waitedMs = 0;
+    while (liveHits < 2 && waitedMs < 30000) {
+      await sleep(250);
+      waitedMs += 250;
+      const st = await c.eval(PROBE, 4000);
       const s = st && st.value;
-      if (s && !s.paused && s.w > 0 && s.t >= FROM + 0.1) break;
+      if (!s || s.paused || !(s.w > 0) || s.t < FROM + 0.1) { prevProbe = null; liveHits = 0; continue; }
+      if (prevProbe && (prevProbe.hash !== s.hash || Math.abs(prevProbe.mean - s.mean) > 0.3)) {
+        liveHits += 1;
+      } else {
+        liveHits = 0;
+      }
+      prevProbe = s;
     }
-    startedAt = Date.now();   // 计时从真正就绪那一下开始，seek 的耗时不算进 seconds
+    if (liveHits < 2) result.note = `等画面真动等了 ${waitedMs / 1000} 秒没等到（冻帧/暂停？），照常开跑`;
+    startedAt = Date.now();   // 计时从真正就绪那一下开始，seek 的等待不算进 seconds
   }
 
   let prep = await c.eval(helpers, 8000);
@@ -1314,6 +1520,10 @@ function saveStrip(dir, bv, strip) {
   result.bv = info.bv || wantBv || 'video';
   result.from = info.t || 0;
   result.title = info.title || '';   // 给「本子衔接」用：按标题找她的观剧笔记
+  // 2026-11-30：总时长要进观看记录（判断「看完」用）。播放器这一秒不一定已经拿到 duration，
+  // 拿不到就记 0，后面按「看到第几秒」记，不瞎猜。
+  const durM = await c.eval('(() => { const v = document.querySelector("video"); return v ? Math.round(v.duration || 0) : 0; })()', 5000).catch(() => null);
+  result.duration = Number(durM?.value) || 0;
   if (!info.hasVideo) { result.note = '页面上没有播放器'; c.close(); return emit(result); }
 
   await c.eval('window.__fishEye && window.__fishEye.initAudio && window.__fishEye.initAudio()', 8000);
@@ -1326,6 +1536,131 @@ function saveStrip(dir, bv, strip) {
   fs.mkdirSync(dir, { recursive: true });
   touchHeartbeat(result.bv);   // 先摸一下，别让守护在开跑前就把视频掐了
 
+  // ── 起播看门（2026-12-07，选 B）────────────────────────────────────
+  // B站 番剧偶尔打开后一直停在 0 秒：缓冲卡住，或者页面还在确认会员/登录态。
+  // 原来这里直接开扫 → 整段空的（扫0 留0），守护那边把这当成「暂停」，
+  // 5 分钟一到就把窗关了——她看到的就是「抓不到 + 浏览器自己关掉」。
+  // 现在先等它起播：8 秒不动就 play() 一次；还不懂就重载页面一次；再不行才照常开跑并写明原因。
+  // 这一段同时摸心跳，别让看片守护在等待期间把窗收走。
+  {
+    const PROBE = '(() => { const v = document.querySelector("video"); if (!v) return { none: true };'
+      + ' return { t: +v.currentTime.toFixed(2), paused: !!v.paused, rs: v.readyState || 0, dur: +(v.duration || 0).toFixed(1) }; })()';
+    const probe = async () => {
+      const r = await c.eval(PROBE, 5000).catch(() => null);
+      return r && !r.err ? r.value : null;
+    };
+    // 2026-12-10：原来 play() 的拒绝被 `p.catch(() => {})` 静默吞掉，救不回来时日志和返回里
+    // 一个字都没有（12/10 凌晨就是这样：kick 了，日志只写"先试着放一下"，然后照样 0→0s）。
+    // 现在把拒绝原因（NotAllowedError / NotSupportedError…）记在页面里，事后读出来写进 note。
+    const kick = () => c.eval('(() => { const v = document.querySelector("video"); if (!v) return { r: "no-video" };'
+      + ' if (!v.paused) return { r: "playing", t: +v.currentTime.toFixed(2) };'
+      + ' const before = +v.currentTime.toFixed(2);'
+      + ' try { const p = v.play();'
+      + '   if (p && p.then) p.then(() => { window.__fishEyeKick = { r: "ok", before }; })'
+      + '     .catch((e) => { window.__fishEyeKick = { r: "reject:" + ((e && (e.name || e.message)) || "unknown"), before }; });'
+      + '   else window.__fishEyeKick = { r: "called", before };'
+      + ' } catch (e) { window.__fishEyeKick = { r: "throw:" + ((e && (e.name || e.message)) || "unknown"), before }; }'
+      + ' return { r: "kicked", before }; })()', 4000).catch(() => null);
+    // 把 play 的最终结果读回来（异步 reject，事后才知道）
+    const readKick = async () => {
+      const k = await c.eval('window.__fishEyeKick || null', 4000).catch(() => null);
+      return k && !k.err ? k.value : null;
+    };
+    // 帮它跳：直接把位置拨到指定秒并接着放（实测在番剧页一次就成）
+    const jump = (sec) => c.eval('(() => { const v = document.querySelector("video"); if (!v) return "no-video";'
+      + ' const before = +v.currentTime.toFixed(2);'
+      + ' try { v.currentTime = ' + sec + '; } catch (e) { return "seek-throw:" + ((e && (e.name || e.message)) || "unknown"); }'
+      + ' try { const p = v.play(); if (p && p.catch) p.catch((e) => { window.__fishEyeKick = { r: "reject:" + ((e && (e.name || e.message)) || "unknown"), before: ' + sec + ' }; }); } catch (e) { return "play-throw:" + ((e && (e.name || e.message)) || "unknown"); }'
+      + ' return "jumped:" + Math.round(v.currentTime || 0); })()', 6000).catch(() => null);
+
+    const gateStart = Date.now();
+    // 2026-12-10：8 秒 → 45 秒。实测番剧页冷启动要几十秒（同一晚的普通视频第一次也要 1 分 20 秒
+    // 才起来），8 秒就判死刑太紧。
+    const GATE_MS = 45000;
+    let st = await probe();
+    let kickInfo = null;
+    if (st && !st.none && !(st.t > 0.3)) {
+      let nudged = false;
+      let jumped = false;
+      while (Date.now() - gateStart < GATE_MS) {
+        await sleep(600);
+        touchHeartbeat(result.bv);
+        st = await probe();
+        if (!st || st.none) continue;
+        if (st.t > 0.3) break;
+        if (st.paused && !nudged) { nudged = true; await kick(); log('起播看门：片子停在 0s，先试着放一下'); }
+        // 15 秒还不动、但流其实已经拿到了（rs>=2 且有 duration）：别干等，主动帮它跳。
+        // 番剧页会停在 OP 结束点（2026-12-10 实测第 18 集：t=88、OP 0–89）暂停着，
+        // 拨过去 + play 一次就动；无 OP 标记的片拨到第 2 秒。
+        if (!jumped && Date.now() - gateStart > 15000 && st.rs >= 2 && st.dur > 0) {
+          jumped = true;
+          const opEnd = await fetchOpEnd(result.bv);
+          const target = opEnd > 0 ? Math.round(opEnd) + 1 : Math.max(1, Math.min(2, Math.floor(st.dur) - 1));
+          const jr = await jump(target);
+          const jv = jr && !jr.err ? jr.value : 'eval 失败';
+          log(`起播看门：15 秒没动（rs=${st.rs} dur=${st.dur}），拨到 ${target}s 再看（OP ${opEnd ? `结束于 ${opEnd}s` : '无标记'}）→ ${jv}`);
+        }
+      }
+      kickInfo = await readKick();
+      if (st && !st.none && !(st.t > 0.3)) {
+        const waited = Math.round((Date.now() - gateStart) / 1000);
+        const why = [`${waited} 秒停在 ${st.t}s`, `readyState=${st.rs}`, `时长=${st.dur}`];
+        if (kickInfo?.r) why.push(`play 返回 ${kickInfo.r}`);
+        if (st.rs < 2 && !(st.dur > 0)) {
+          // duration 也是 0 = 播放地址根本没回来（2026-12-11 实测：12:47 那次连着重载 5 次，
+          // 越要越像在刷接口，B站 更容易限流，反而更回不来）。这种情况重载没有意义，直接收。
+          result.note = `播放地址没回来（${why.join('，')}）。重载也没用——等 3~5 分钟再开，别连着试。`;
+          log(`起播看门：放弃，播放地址没回来（${why.join('，')}），不重载`);
+        } else if (st.rs < 2) {
+          // 页面已经知道这条片多长、只是解码没起：这时重载一次是有意义的
+          log(`起播看门：${waited} 秒还是 0s 且 readyState=${st.rs}（解码没起），重载页面一次`);
+          await c.eval('(() => { try { location.reload(); } catch (e) {} return "reloading"; })()', 4000).catch(() => null);
+          const t1 = Date.now();
+          let rev = null;
+          while (Date.now() - t1 < 45000) {
+            await sleep(800);
+            touchHeartbeat(result.bv);
+            st = await probe();
+            if (!st || st.none) continue;
+            if (st.t > 0.3) { rev = st; break; }
+            if (st.paused) await kick();
+            if (st.rs >= 2) { rev = st; break; }   // 有画面了就先开扫，后面交给循环跟
+          }
+          if (!rev) {
+            const k2 = await readKick();
+            result.note = `视频一直没起播（${why.join('，')}${k2?.r ? `，重载后 play 返回 ${k2.r}` : ''}）`;
+            log(`起播看门：放弃（${why.join('，')}）`);
+          } else {
+            // 重载后页面里的 helpers 没了，重新注入
+            const re = await c.eval(helpers, 8000);
+            if (re.err) { result.note = `重载后页面准备失败：${re.err}`; c.close(); return emit(result); }
+            const m2 = await c.eval('window.__fishEye ? window.__fishEye.info() : { error: "helpers-gone" }', 6000);
+            if (m2.err || !m2.value || m2.value.error) {
+              result.note = `重载后读页面失败：${m2.err || m2.value?.error || '无返回'}`;
+              c.close(); return emit(result);
+            }
+            result.from = m2.value.t || 0;
+            result.bv = m2.value.bv || result.bv;
+            log(`起播看门：重载后起来了（${result.from}s）`);
+          }
+        } else {
+          // 流在、画面就绪、就是不播：把原因照实写给她，别只说「没录到」
+          result.note = `视频没起播（${why.join('，')}）。播放窗可能不在前台或被挡，也可能页面卡住了——先 qq_open_video 重开一次。`;
+          log(`起播看门：放弃（${why.join('，')}）`);
+        }
+      } else if (st && !st.none) {
+        log(`起播看门：接上了（${st.t}s）${kickInfo?.r && kickInfo.r !== 'ok' ? `，play ${kickInfo.r}` : ''}`);
+      }
+      // 等待不算进「要看的这段时长」，否则她会少拿到画面
+      startedAt = Date.now();
+    } else if (st && st.none) {
+      // 45 秒等下来连 <video> 都没有：页面没加载好，或者渲染进程崩了。
+      result.note = '页面上找不到 <video>（播放器没起来或页面崩了）。先 qq_open_video 重开一次这条片。';
+      log('起播看门：页面上没有 <video>');
+      startedAt = Date.now();
+    }
+  }
+
   // ── 接力：把上次没拼满的那几帧填回格子（2026-11-26 递送原则）────────────
   // 同一个 BV 才接得上（换片天然分目录）；这次从比上次攒到的地方更早看起
   // （往回跳 > 5 秒 = 重看了），旧帧就作废，否则时间顺序会反。
@@ -1333,12 +1668,26 @@ function saveStrip(dir, bv, strip) {
   try {
     if (fs.existsSync(pendingPath)) {
       const saved = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
-      const lastT = Number(saved.lastT) || 0;
+      // 上一批按停后写的精确位置优先；pending.json 的 lastT 只是最后一张图的时间，会差几秒
+      let lastT = 0;
+      try {
+        const lt = path.join(dir, '.lastto');
+        if (fs.existsSync(lt)) lastT = Number(String(fs.readFileSync(lt, 'utf8')).trim()) || 0;
+      } catch {}
+      if (!lastT) lastT = Number(saved.lastT) || 0;
       const nowT = Number(result.from) || 0;
       if (lastT > 0 && nowT + 5 < lastT) {
         fs.unlinkSync(pendingPath);
         log(`接力作废：这次从 ${nowT}s 看起，比上次攒到 ${lastT}s 更早（往回跳了）`);
       } else {
+        // 2026-12-10：这里原来试过"批间空档就拨回去补看"，撤掉了。
+        // 原因：批 A 若留帧很少、没写 pending.json，读到的 lastT 还是更早那一批的值，
+        // 一拨就把画面甩到几十秒前（实测 A 到 56.4s、B 却从 38s 起），观感比漏帧更差。
+        // 漏帧在源头治：批次结束一律按停（见文件末尾），批间画面根本不会往前走。
+        // 这里只留一条诊断日志：万一按停没生效，翻日志能看见空档多大。
+        if (lastT > 0 && nowT > lastT + 3) {
+          log(`批间空档：上次记到 ${Math.round(lastT)}s，这次从 ${Math.round(nowT)}s 起，中间 ${Math.round(nowT - lastT)} 秒没人抓（按停没生效？）`);
+        }
         const loaded = await c.eval(`window.__fishEye && window.__fishEye.preload ? window.__fishEye.preload(${JSON.stringify(saved)}) : 0`, 25000);
         const n = Number(loaded?.value) || 0;
         if (n > 0) { result.resumed = n; log(`接力上了：上次攒的 ${n} 帧填回格子`); }
@@ -1354,9 +1703,41 @@ function saveStrip(dir, bv, strip) {
   let cuts = 0, forces = 0, maxSpike = 0, swaps = 0, keptBytes = 0, lastMode = 'base', fastTicks = 0;
   const loudTimes = [];
 
+  // 页面内模式：先把节拍器起在页面里，node 只来取货。
+  let inbox = [];
+  let inboxInfo = null;
+  if (INPAGE) {
+    const st = await c.eval(`window.__fishEye ? window.__fishEye.auto(${INPAGE_MS}, ${th}, ${forceGapMs}, ${loudSpike}, ${minGapMs}) : { error: "helpers-gone" }`, 8000);
+    if (st.err || st.value?.error) {
+      result.note = `页面内节拍没起来：${st.err || st.value?.error}`;
+      log(`页面内节拍没起来：${st.err || st.value?.error}`);
+    } else {
+      log(`页面内节拍已起：每 ${INPAGE_MS} 毫秒一跳`);
+    }
+  }
+
   while (Date.now() < deadline) {
     touchHeartbeat(result.bv);
-    const g = await c.eval(`window.__fishEye ? window.__fishEye.tick(${th}, ${forceGapMs}, ${loudSpike}, ${minGapMs}) : { error: "helpers-gone" }`, 12000);
+    let g;
+    if (INPAGE) {
+      if (!inbox.length) {
+        await sleep(900);
+        const d = await c.eval('window.__fishEye ? window.__fishEye.drain() : { error: "helpers-gone" }', 30000);
+        if (d.err || d.value?.error) {
+          g = { err: d.err || d.value?.error };
+        } else {
+          inbox = (d.value?.items || []).slice();
+          inboxInfo = d.value?.info || null;
+          if (inboxInfo && inboxInfo.err) log(`页面内报错：${inboxInfo.err}`);
+        }
+      }
+      if (!g) {
+        if (!inbox.length) continue;      // 这一轮没抓到新画面，回去再等
+        g = { value: inbox.shift() };
+      }
+    } else {
+      g = await c.eval(`window.__fishEye ? window.__fishEye.tick(${th}, ${forceGapMs}, ${loudSpike}, ${minGapMs}) : { error: "helpers-gone" }`, 12000);
+    }
 
     // 探测：把每跳的「全图变化 / 背景带变化 / 集中度 / 结构距离 / 留没留 / 为什么」记下来。
     // 2026-11-27：上限 80 → 2000。80 连 12 秒 @0.2 秒扫（60 跳）都够呛，全片扫一遍更是必溢出，
@@ -1452,6 +1833,7 @@ function saveStrip(dir, bv, strip) {
       if (g.value.ended) { result.ended = true; break; }
     }
 
+    if (INPAGE) continue;   // 页面自己踩节拍，node 只在队列空了才去取下一批
     const remain = deadline - Date.now();
     if (remain <= 0) break;
     // 快剪时催一催：0.4 秒一跳（实测拿到 ~0.44 秒），慢片还是按参数文件的 scan。
@@ -1461,6 +1843,45 @@ function saveStrip(dir, bv, strip) {
     lastMode = tickMode;
     const beat = tickMode === 'fast' ? FAST_SCAN_MS : scanSec * 1000;
     await sleep(Math.min(beat, remain));
+  }
+
+  if (INPAGE) {
+    await c.eval('window.__fishEye && window.__fishEye.autoStop ? window.__fishEye.autoStop() : 0', 5000);
+    if (inboxInfo) {
+      result.inpage = {
+        intervalMs: inboxInfo.intervalMs,
+        runs: inboxInfo.runs,
+        cpuMs: Math.round(inboxInfo.ms),
+        queuedLeft: inbox.length,
+      };
+    }
+  }
+
+  // ── 批次一结束就按停（2026-12-10，反馈的"批次中间有间隔、会漏画面"）──────
+  // 原来按停放在整个脚本最后，可抓帧停后面还有十几到二十秒的 OCR / 字幕 / 弹幕要跑，
+  // 那段时间画面照样往下走，等她下一批回来时就漏掉一大段。
+  // 实测：A 批到 121.4s，空 30 秒后 B 批从 172.2s 起 —— 多出来的 50 秒正是 OCR 那段时间播的。
+  // 所以抓帧一停就按住，后面的活都不需要画面在动。
+  if (result.frames > 0 && !result.ended) {
+    let held = 'noop';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const pr = await c.eval(`(() => { const v = document.querySelector('video'); if (!v) return 'no-video';
+        if (v.paused || v.ended) return 'held@' + Math.floor(v.currentTime || 0);
+        try { v.pause(); } catch (e) { return 'pause-throw'; }
+        return (v.paused ? 'held@' : 'still-playing@') + Math.floor(v.currentTime || 0); })()`, 6000).catch(() => null);
+      held = pr && !pr.err ? String(pr.value) : 'eval 失败';
+      if (held.startsWith('held') || held === 'no-video') break;
+      await sleep(300);
+    }
+    result.held = held;
+    // 记到按停的实际位置：pause 落地比抓帧结束晚一点点（实测 0.2~1.1 秒），
+    // 不修的话下一批会把这 1 秒当成"批间空档"报出来，误导排查。
+    const heldAt = /^held@(\d+)$/.exec(held);
+    if (heldAt) result.to = Math.max(Number(result.to) || 0, Number(heldAt[1]));
+    // 落一个精确的「停在哪」：pending.json 的 lastT 只是最后一张图的时间（比 to 早几秒到十几秒），
+    // 拿它算批间空档会误报。下一批读这个文件来对照。
+    try { fs.writeFileSync(path.join(dir, '.lastto'), String(result.to), 'utf8'); } catch {}
+    log(`抓帧结束，按住画面：${held}`);
   }
 
   // ── 收尾：先把待定那一帧贴进去，再看这一张满没满（递送原则）──────────────
@@ -1535,7 +1956,7 @@ function saveStrip(dir, bv, strip) {
       dedup.push(row);
     }
     result.subtitles = dedup;
-    // ── 字幕对账（2026-11-29，狗修金：「偶尔缺一句我也不知道，除非特地去看字幕文件」）──
+    // ── 字幕对账（2026-11-29，「偶尔缺一句我也不知道，除非特地去看字幕文件」）──
     // 页面数着「字幕变了几次」，这里拿它跟「真正认出来的句数」对账：
     // 差出来的就是**这一次漏掉的句子**，直接写进 note，她/他不用去翻文件也能看见。
     // 只在差得明显时提示（差 1 句以内算正常抖动：淡入淡出、同一句换行都会被多数一次）。
@@ -1593,7 +2014,33 @@ function saveStrip(dir, bv, strip) {
       ? `扫了 ${result.scanned} 次，留 ${result.frames} 个画面（换镜头 ${cuts}、兜底 ${forces}、窗口内换掉 ${swaps}${subNote}），拼成 ${result.grids.length} 张${sizes ? `（宫格 ${sizes}）` : ''}`
       : '一个画面都没留';
   }
+
+  // ── 狂暴模式跑完先把画面按住（2026-11-30，定：只在狂暴里按）──────────
+  // 实测 BV1CH4y1576H（芙莉莲 Zoltraak）：两批之间各丢 15 秒，卡在换批的缝里 ——
+  // 她看完一批、想几秒、再调下一批的时候视频还在自己往下播。
+  // 狂暴的批次短、换批密，缝最致命，所以这里一结束就 pause，下一批开头脚本会自己 v.play() 接上
+  // （见上面的 resume 逻辑），播放窗也不会关（守护只在暂停很久之后才关）。
+  // **只在狂暴里做**：平时那一档一批 110 秒，人自己也会翻同一个窗口，
+  // 每批跑完就按停会打断他看片 —— 那是拿他的体验换十几秒，不值。
+  // 2026-12-10：按停已经挪到"抓帧一结束"那里做了（见上面），这里不再重复。
+  // 这里只补一次保险：万一上面那次没按住（页面自己抢回播放），收尾时再试一遍。
+  if (result.ok && !result.ended && result.held && !String(result.held).startsWith('held')) {
+    const pr2 = await c.eval(`(() => { const v = document.querySelector('video'); if (!v) return 'no-video';
+      if (v.paused || v.ended) return 'held@' + Math.floor(v.currentTime || 0);
+      try { v.pause(); } catch (e) { return 'pause-throw'; }
+      return (v.paused ? 'held@' : 'still-playing@') + Math.floor(v.currentTime || 0); })()`, 6000).catch(() => null);
+    const h2 = pr2 && !pr2.err ? String(pr2.value) : 'eval 失败';
+    if (h2 !== result.held) log(`收尾再按一次：${h2}`);
+  }
+
+  // ── 观看记录（2026-11-30 定）──────────────────────────────────────
+  // 每批跑完记一行；同一个 BV 只留一行，重看就更新「看到」。她自己用「手工：」补标签。
+  recordWatchNote(result);
   log(`${result.bv} ${result.from}→${result.to}s 扫${result.scanned} 留${result.frames} 格${result.grids.length} ${result.ended ? '播完' : '到点'}`);
+  if (RUSH) {
+    result.rush = true;
+    disarmRush(`${result.bv} ${result.from}→${result.to}s，${result.grids.length} 张`);
+  }
   emit(result);
 })();
 
@@ -1608,3 +2055,4 @@ function emit(r) {
   const whyLine = Object.entries(r.why || {}).map(([k, v]) => `${k}=${v}`).join(' ');
   if (whyLine) console.log(`  为什么：${whyLine}｜最长空档 ${r.maxSkipRun || 0} 跳`);
 }
+

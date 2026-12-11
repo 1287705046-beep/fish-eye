@@ -54,6 +54,16 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('');
       const dirty = useRef(false);
       const timer = useRef(null);
+      const [rush, setRush] = useState(null);
+
+      useEffect(() => {
+        let cancelled = false;
+        fetch(`${API}/rush`, { headers: { accept: 'application/json' } })
+          .then((r) => r.json())
+          .then((b) => { if (!cancelled && b?.ok) setRush(b); })
+          .catch(() => {});
+        return () => { cancelled = true; };
+      }, []);
 
       useEffect(() => {
         let cancelled = false;
@@ -95,6 +105,25 @@ window.__ModuleLoader__.load({
         setState((prev) => (prev ? { ...prev, tuning: { ...prev.tuning, [key]: value } } : prev));
       };
 
+      // 狂暴开关：不和 tuning 一起批量存（那是数字，这是布尔），单独一个接口、点一下立刻生效。
+      const toggleRush = async () => {
+        const next = !(rush?.armed);
+        setMessage(''); setError('');
+        try {
+          const response = await fetch(`${API}/rush`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ armed: next }),
+          });
+          const body = await response.json();
+          if (!response.ok || !body?.ok) throw new Error(body?.error || `HTTP ${response.status}`);
+          setRush(body);
+          setMessage(next ? '狂暴模式已开 · 她下一次抓帧按这个走，跑完自动关' : '狂暴模式已关');
+        } catch (e) {
+          setError(`开关失败：${String(e?.message ?? e)}`);
+        }
+      };
+
       if (!state) {
         return h('div', { style: { padding: '16px 2px', fontSize: '13px', opacity: 0.75 } },
           error ? `读不到陪看参数：${error}` : '读取陪看参数…');
@@ -122,6 +151,27 @@ window.__ModuleLoader__.load({
       };
 
       return h('div', { style: { maxWidth: '720px', padding: '4px 2px' } },
+        h('div', { style: { ...card(), marginBottom: '12px' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
+            h('span', { style: { fontWeight: 600 } }, '狂暴模式'),
+            h('button', {
+              type: 'button',
+              style: {
+                padding: '6px 12px', borderRadius: '8px', border: BORDER,
+                background: rush?.armed ? 'rgba(255,120,80,.18)' : 'transparent',
+                color: 'inherit', cursor: 'pointer', font: 'inherit', fontSize: '12.5px',
+              },
+              onClick: toggleRush,
+            }, rush?.armed ? '已开 · 点一下关掉' : '开一次（播完自动关）'),
+            h('span', { style: { fontSize: '12px', opacity: 0.7 } },
+              rush?.armed ? '下一次抓帧就按狂暴走' : '关着')),
+          h('div', { style: { fontSize: '11.5px', lineHeight: 1.6, opacity: 0.6, marginTop: '6px' } },
+            '把四道闸门一起放开、改成页面内连续取、格子缩到 540p：同样一段片子多抓好几倍画面，token 也跟着涨。',
+            '开完只对**下一次**抓帧生效，跑完自动关，不会留在开着。播放器左侧面板那个按钮和这里是同一个开关。'),
+          rush?.lastAt
+            ? h('div', { style: { fontSize: '11px', opacity: 0.5, marginTop: '4px' } },
+              `上次跑完：${new Date(rush.lastAt).toLocaleString()}${rush.note ? ` · ${rush.note}` : ''}`)
+            : null),
         h('div', { style: card() },
           h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '陪看参数'),
           h('div', { style: { fontSize: '12px', lineHeight: 1.65, opacity: 0.75 } },
