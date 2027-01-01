@@ -67,7 +67,7 @@ console.log('[4] 多余的字段不写进去');
 {
   writeTuning({ th: 22, 我要捣乱: 1 });
   const onDisk = JSON.parse(fs.readFileSync(TUNING_FILE, 'utf8'));
-  check('只有四项', Object.keys(onDisk).length === 4, Object.keys(onDisk).join(','));
+  check('只有认识的键', Object.keys(onDisk).length === 14, Object.keys(onDisk).join(','));
   check('th 是 22', onDisk.th === 22, String(onDisk.th));
 }
 

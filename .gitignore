@@ -8,3 +8,7 @@ Thumbs.db
 *.bak-*
 *.pre.js.bak
 
+
+_capture-*/
+scripts/__pycache__/
+*.pyc
