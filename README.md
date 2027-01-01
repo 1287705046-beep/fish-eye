@@ -66,7 +66,7 @@ B站是第一个适配器：普通视频（`/video/BV...`）和番剧（`/bangum
 
 1. **本地高频扫描**：页面里每 0.5 秒取一张 32×18 的缩略图，和上一张算平均绝对差，在浏览器里打分，不花模型的钱。
 2. **按变化留帧**：差异够大（换镜头、动作戏）才从 `<video>` 上 drawImage 一张格子；画面没动就跳过，但每 20 秒强制留一张兜底。
-3. **凑满就交，没满就攒**：攒满一格立刻 `toDataURL` 交回 node 落盘——不在页面里攒，因为分段导航会把页面清了。格子数跟着画面快慢变：慢片 2×2，打戏/快剪自动切 3×3 九格。
+3. **凑满就交，没满就攒**：攒满一格立刻 `toDataURL` 交回 node 落盘——不在页面里攒，因为分段导航会把页面清了。**出厂（`--nine` 开）慢档和快剪两档都是 3×3 九格**，快慢只差在扫描节拍和留帧间隔；只有显式关掉九格（`--nine 0`）才回到旧的两档：慢片 2×2 四格，快剪 3×2 六格。
 
    一批看不满一张时**不丢，也不把空格当画面送出去**：已经抓到的帧会存进 `<集号>/pending.json`，下一批抓到的画面接着往这些空格里填，填满才出完整那张。中途交出来的半张图，右下角印一个 `2/9` 的角标，说明攒到第几格了。换片、或者往回跳超过 5 秒（等于重看），攒着的帧作废——不然时间顺序会反。
 4. **一段一交**：跑满 5 分钟、累计字节到约 2.6 MB 或播完就收尾，返回每张图的位置和每格的秒数。
@@ -333,8 +333,9 @@ node scripts/test-watch-library.mjs   # OK: watch-library 5/5
 | `--th` / `th` | 20 | 变化阈值：换镜头 160~220，静止 0.16，20 只抓真切换（早期 12，太敏感）。只算上半幅 |
 | `--min-gap` / `minGap` | 3 秒 | 慢档两次留帧的最短间隔 |
 | `--force-gap` / `forceGap` | 20 秒 | 一直不动时的兜底留帧间隔 |
-| `--cols` `--rows` | 2×2（九格开时自动 3×3） | 慢片每格短边 360；九格短边 243 |
-| `--nine` / `nine` | 1（开） | 九格；设 0 退回旧两档 |
+| `--nine` / `nine` | 1（开，出厂默认） | 九格：慢档、快剪**两档都是 3×3**，每格短边 243，整图长边 1296（16:9 片源）。设 0 才退回旧两档 |
+| `--cols` `--rows` | 2×2（仅 `--nine 0` 时生效） | 九格开着时这两项不起作用；关掉九格后是慢档的格数，每格短边 360 |
+| `--fast-cols` `--fast-rows` | 3×2（仅 `--nine 0` 时生效） | 关掉九格后快剪档的格数（六格 1920×720）；九格开着时不生效 |
 | `--max-grids` / `maxGrids` | 20 | 一批最多几张；还会被体积闸卡一次 |
 | `--bg-move` / `bgMove` | 2 | 外围那一圈要变这么多才算机位真动；0 关掉 |
 | `--fast-min-gap` / `fastMinGap` | 1 秒 | 快剪时两张图最短间隔 |
@@ -377,9 +378,15 @@ node scripts/test-watch-library.mjs   # OK: watch-library 5/5
 ```bash
 # 1. 用独立 profile 起浏览器，开调试端口，打开一条视频
 #    （独立 profile 是为了不碰你自己的浏览器登录态）
-msedge --remote-debugging-port=9333 \
-       --user-data-dir=%TEMP%\bili-watch-profile \
-       "https://www.bilibili.com/video/BV1Mx2azBEcV"
+
+#    Windows（cmd / PowerShell；PowerShell 里换行是反引号，这里写成一行避免歧义）：
+msedge --remote-debugging-port=9333 --user-data-dir="%TEMP%\bili-watch-profile" "https://www.bilibili.com/video/BV1Mx2azBEcV"
+
+#    Linux（chromium / google-chrome 换成你装的浏览器启动命令）：
+google-chrome --remote-debugging-port=9333 --user-data-dir="${TMPDIR:-/tmp}/bili-watch-profile" "https://www.bilibili.com/video/BV1Mx2azBEcV"
+
+#    macOS（不在 PATH 里时用应用内的绝对路径）：
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9333 --user-data-dir="${TMPDIR:-/tmp}/bili-watch-profile" "https://www.bilibili.com/video/BV1Mx2azBEcV"
 
 # 2. 抓一批（默认 300 秒，--json 把结果原样打出来）
 node src/watch-frames.mjs --seconds 300 --json
@@ -388,7 +395,7 @@ node src/watch-frames.mjs --seconds 300 --json
 node scripts/watch-library-cli.mjs list
 node scripts/watch-library-cli.mjs open BV1Mx2azBEcV
 
-# 4.（可选）守着那个窗：置顶、被跳走拉回、播完关窗、每 14 分钟分段续播
+# 4.（可选，仅 Windows）守着那个窗：置顶、被跳走拉回、播完关窗、每 14 分钟分段续播
 node src/player-guard.mjs
 
 # 5. 自测
