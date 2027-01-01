@@ -11,7 +11,7 @@
     "force-gap": 1,
     "max-grids": 0
   },
-  "pageUrl": "https://www.bilibili.com/video/BV11Hsy6AETC/?vd_source=f9f761fbefd1963388ae03f71dc870c3",
+  "pageUrl": "https://www.bilibili.com/video/BV11Hsy6AETC/",
   "ranAt": "2026-11-26T07:22:48.000Z",
   "summary": {
     "bv": "BV11Hsy6AETC",
@@ -24,9 +24,9 @@
     "scanned": 28,
     "bytes": 351536,
     "gridFiles": [
-      "C:\\Users\\12877\\.dsh\\see-now\\frames\\BV11Hsy6AETC\\grid-BV11Hsy6AETC-010-1795677774250.jpg",
-      "C:\\Users\\12877\\.dsh\\see-now\\frames\\BV11Hsy6AETC\\grid-BV11Hsy6AETC-019-1795677780038.jpg",
-      "C:\\Users\\12877\\.dsh\\see-now\\frames\\BV11Hsy6AETC\\grid-BV11Hsy6AETC-tail-1795677780418.jpg"
+      "<FRAME_DIR>\\BV11Hsy6AETC\\grid-BV11Hsy6AETC-010-1795677774250.jpg",
+      "<FRAME_DIR>\\BV11Hsy6AETC\\grid-BV11Hsy6AETC-019-1795677780038.jpg",
+      "<FRAME_DIR>\\BV11Hsy6AETC\\grid-BV11Hsy6AETC-tail-1795677780418.jpg"
     ],
     "gridTimes": [
       [

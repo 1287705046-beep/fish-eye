@@ -13,7 +13,7 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
 engine = RapidOCR(use_det=False, use_cls=False)
-DIR = sys.argv[1] if len(sys.argv) > 1 else r"E:\鲸鱼工作区\raw-subs"
+DIR = sys.argv[1] if len(sys.argv) > 1 else "raw-subs"
 
 
 def ocr(img):

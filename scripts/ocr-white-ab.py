@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """亮背景上的白字：几种预处理对比（2026-11-29 诊断，一次性）"""
 import glob
+import sys
 
 from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
@@ -53,7 +54,8 @@ def white_only(img):
     return out
 
 
-files = sorted(glob.glob(r"E:\鲸鱼工作区\raw-subs\raw-*.png"))
+DIR = sys.argv[1] if len(sys.argv) > 1 else "raw-subs"
+files = sorted(glob.glob(f"{DIR}/raw-*.png"))
 for path in files:
     img = Image.open(path).convert("RGB")
     cases = {

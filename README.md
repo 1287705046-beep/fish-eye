@@ -4,7 +4,7 @@
 
 fish-eye 让模型**陪着一起看**视频，而不是看完再给一份总结。
 
-它连上你已经打开的浏览器，在播放器页面里跟着播放往下看：画面变了才留帧、拼成宫格；字幕除了读接口，还会在本地把画面上的字认出来；声音直接从播放器页内录下来；看完一段，就把「看到哪、这一段的台词、当时说过的话」记进一个本机资料库——下次再问起这部片，它翻得出来，下一批开口前还能先把「前情」递回去。
+它连上你已经打开的浏览器，在播放器页面里跟着播放往下看：画面变了才留帧、拼成宫格；字幕不走平台接口，由本地 OCR 把画面上的字认出来；声音直接从播放器页内录下来；看完一段，就把「看到哪、这一段的台词、当时说过的话」记进一个本机资料库——下次再问起这部片，它翻得出来，下一批开口前还能先把「前情」递回去。
 
 B站是第一个适配器：普通视频（`/video/BV...`）和番剧（`/bangumi/play/ep...`）都认；番剧没有 BV 号，就用 `ep` 号当集号。
 
@@ -20,7 +20,7 @@ B站是第一个适配器：普通视频（`/video/BV...`）和番剧（`/bangum
 | 能力 | 做什么 | 靠什么 | 要不要额外装东西 |
 |---|---|---|---|
 | **看** | 按画面变化留帧，拼成 3×3 九格交给模型 | 页面内 `<video>` drawImage + 本地亮度差异，零依赖 | 不用 |
-| **读** | 带秒数的台词文本 | B站字幕接口 → 字幕轨校验；接口不行/不可信时用本地 OCR 认画面底部的字 | 接口不要钱；OCR 可选，约 100 MB |
+| **读** | 带秒数的台词文本 | 本地 OCR 认画面底部烧录的字幕（RapidOCR，不联网）；`subtitle-guard.js` 的字幕轨校验是另附纯函数，未接入抓帧脚本 | OCR 可选，约 100 MB |
 | **听** | 这一轮的高保真声音，可回听、可转写 | 页内 `MediaElementSource → MediaRecorder` 直采 Opus，ffmpeg 解成 48k 立体声 + 16k 单声道 WAV | 要 ffmpeg；登记录音库是可选的 |
 | **记** | 看过的片、时段、台词、音频 id、看时说过的话；前情、跨片找原话、可删可关 | 本机 JSON 资料库（记忆插槽） | 不用 |
 
@@ -49,7 +49,7 @@ B站是第一个适配器：普通视频（`/video/BV...`）和番剧（`/bangum
 
 ![2027-01-01 实测宫格：3×3，972×729](docs/images/grid-20270101.jpg)
 
-为什么这张是 972×729 而不是 1296×729：九格每格**短边固定 243 px、长边按视频自身宽高比算**。16:9 的片子得 432×243，整图 1296×729；这部是 4:3，得 324×243，整图 972×729。宫格图的长边都不会超过 1300。
+为什么这张是 972×729 而不是 1296×729：九格每格**短边固定 243 px、长边按视频自身宽高比算**。16:9 的片子得 432×243，整图 1296×729；这部是 4:3，得 324×243，整图 972×729。普通档宫格图的长边都不会超过 1300。（狂暴模式下每格短边缩到 180，16:9 整图 960×540，见下面「参数速查」末尾。）
 
 第二批返回的 `recap` 原文（截断）：
 
@@ -147,24 +147,22 @@ B站是第一个适配器：普通视频（`/video/BV...`）和番剧（`/bangum
 
 ## 读：字幕从哪里来
 
-### 两个来源，谁可信用谁
+### 实际走的是画面 OCR
 
 ```
-B站 字幕接口（x/player/v2 + x/player/wbi/v2，两边互补，人工字幕优先）
-        │  过一遍 subtitle-guard：覆盖率 / 密度 / 断层
-        │  被拦下、拿不到、或接口字幕与画面上的字明显对不上
-        ▼
-画面字幕条 OCR（RapidOCR，本地跑，不联网）
+页面内字幕采样（每 --sub-poll 看一次下半部；字幕变了、或到 --sub-gap 兜底时裁一条白字掩码条）
         │  拍摄中边看边试认、抓完统一 OCR、去重
         ▼
 带秒数的台词文本 result.subtitles；画面宫格照常交付
 ```
 
+`src/watch-frames.mjs` **不请求 B站字幕接口**，也不读 `<track>`、不读 DOM；`result.subtitles` 里的每一条都来自本地 RapidOCR（`scripts/ocr-subtitles.py`）。B站大量视频的字幕是直接烧在画面里的，所以这里只认画面上的字。
+
 字幕永远只是参考：`result.note` 里会如实写明「抓到 N 次像字幕，认出 M 句」，拿不准的地方让模型看画面，别拿字幕编剧情。
 
-### 字幕轨校验：三个判据
+### 另附：字幕轨校验（`src/subtitle-guard.js`，未接入抓帧脚本）
 
-`src/subtitle-guard.js` 是纯函数。B站 的字幕轨可能是错的——实测遇到过一条：动画片挂了 428 条 AI 字幕，内容是另一场电竞解说，跨度 765 秒、片长 6969 秒。
+这个文件是一组独立纯函数（`rankSubtitleTracks` / `pickSubtitleTrack` / `mergeSubtitleTracks` / `firstUsableSubtitle` / `validateSubtitleCues`），留给「自己拉 B站 字幕接口」的宿主用；本仓库的抓帧脚本没有 import 它，下面这些结论来自当时直接用接口数据做的验证。B站 的字幕轨可能是错的——实测遇到过一条：动画片挂了 428 条 AI 字幕，内容是另一场电竞解说，跨度 765 秒、片长 6969 秒。
 
 - **覆盖率**：字幕跨度不到片长的 30% → 丢。**只有这一条真挡得住错轨**（那条片子 11%）。
 - **密度**：平均每 10 秒不到 1 条 → 丢。挡的是残轨。
@@ -189,14 +187,14 @@ python -m pip install rapidocr-onnxruntime
 **当前链路（`src/watch-frames.mjs` + `scripts/ocr-subtitles.py`）**：
 
 1. **页面内独立采样**：每 `--sub-poll`（默认 0.3 s）看一次画面底部，字幕在变（或每 `--sub-gap` 兜底看一眼）就裁一条白字掩码条；每张条带一个粗亮纹指纹。
-2. **拍摄中先锁位、先试认**：开片头几条边拍边 OCR，认出一条像样的就把「字幕带在画面里的上下沿」锁住（`result.subtitleLock`），之后只在这个高度带里找字；拍摄中已认的条缓存下来，抓完不再重认，也不白占 OCR 次数。**字幕在画面中上部、不在底部带里的片子，这一步会把带子挪过去。**
+2. **拍摄中先锁位、先试认**：开片头几条边拍边 OCR，认出一条像样的（高置信、至少 5 字）就把「字幕带在画面里的上下沿」锁住（`result.subtitleLock`），之后只在这个高度带里找字；拍摄中已认的条缓存下来，抓完不再重认，也不白占 OCR 次数。**锁位只会在画面下半部挪动**：初始候选只从底部带里裁（横屏 `y 0.80–0.98`，窄画幅扩到 `0.64–0.99`），锁定后新带的上沿最低到 0.5、下沿不超过 1。顶部、竖排或中上部的字幕不在采样范围内，不会被这一步「挪过去」。
 3. **抓完统一 OCR**：
    - **多行题字先切行**：RapidOCR 单行模式吃两行图只认一半；`ocr-subtitles.py` 用横向暗像素投影找每一行的字芯，再逐行认、从下到上拼回；两行紧贴时用强投影谷切，非末行只保留到字芯末，避免把上一行尾笔认成下一行开头的假字。
    - **同一句只认一张**：时间相邻（≤2.1 s）且指纹差 ≤2.5% 的连续条并成一簇（实测同句相邻帧差异 0~1.4%，换句 3.7~43%），每簇认最早一组的代表帧，低分（<0.90 或有效字不足 2 个）时再认簇里同组的备选条复核，整条被整幅画面污染（`fullBand`）的簇不送复核。
    - **单条低分有第二次机会**：识别结果不足 2 字或置信度 <0.6 时，放大 1.6 倍 + 自动对比度再认一次，取更好的。
    - **宽条不乱缩**：宽超过 1400 才等比缩到 1400；早先缩到 600 是错字大户，试过把上限提到 2048 并给宽条整体转灰度，回放反而多出假字、耗时也不稳，没保留。
 4. **采信前复核、去重**：拍摄中试认的低分条，若没到强门槛（≥0.95 且 ≥5 字），只有在同一段连续画面里成组出现（相邻 ≤1.8 s、≥2 条）才当淡入/抖动证据；孤立的一次性低分只留在诊断里。最后相邻同句归并（留最早那条），去重掉的记进 `result.subDedupDrops`。
-5. **如实对账**：`result.note` / `result.subAudit = {changes, lines, missed}` 写明这一段「疑似字幕变化 N 次、采信 M 句」；`ocrGroups / ocrClusters / ocrMergedGroups / ocrPreferred / ocrRetries / ocrSkippedPolluted / ocrTried / ocrMs / ocrLateAttempts / earlyDropped` 都在 JSON 里，方便对着一帧帧核。
+5. **差值明显才对账**：疑似字幕变化 ≥4 次且漏认 ≥2 句时，才写 `result.subAudit = {changes, lines, missed}`，并在 `result.note` 里拼上「疑似字幕变化 N 次、采信 M 句（rate%）」；差得不多时 `subAudit` 不出现，`note` 只有「…，字幕 M 句」。`ocrGroups / ocrClusters / ocrMergedGroups / ocrPreferred / ocrRetries / ocrSkippedPolluted / ocrTried / ocrMs / ocrLateAttempts / earlyDropped` 都在 JSON 里，方便对着一帧帧核。
 
 **实测效果**（2026-12-27，一条 117 秒的片子、40 秒段落，纯 OCR 路径）：
 
@@ -216,7 +214,7 @@ python -m pip install rapidocr-onnxruntime
 
 - 画面里的白物体、题字、爆炸闪光偶尔被当成字幕条（新实测里 8.4 s 的 `□A`、9~11 s 的几条乱字，都被门槛挡下、没进 `subtitles`，但确实花了 OCR 时间）；`--sub-conf` 能挡掉大部分低分噪声。
 - 认错字仍然会发生（比如「入场」认成「人场」、「指令」认成「指仓」这类音近/形近错误），所以台词只当参考；要引用原话时，最好对一眼同一秒的宫格。
-- 一段里字幕若和中文字幕带不在同一高度（竖排、顶部注释），锁位之后可能认不到，需要关掉 OCR 锁或用 `--keep-strips 1` 留条排查。
+- 一段里字幕若不在下半部那条带里（竖排、顶部注释、位置乱跳），OCR 认不到属正常（没有关锁的开关）；可以用 `--sub-ocr 0` 退回纯画面，或用 `--keep-strips 1` 留条排查。
 
 ---
 
@@ -233,7 +231,7 @@ python -m pip install rapidocr-onnxruntime
 
 实测：2026-12-27 页内直采两轮 0 掉样、与源音轨相关 0.998–0.9998，频带/立体声/有效段电平与源逐项一致；同轮系统回环会丢 69–773 ms、且只有 16 kHz 单声道。2027-01-01 的新一批各录到 39.599 s / 19.828 s，与抓帧区间对齐。代价：要求页面是真 `<video>`；每次换页/换视频要重新建 AudioContext；要装 ffmpeg；WAV 比 16 kHz 大（48 kHz 立体声 1.5 Mbps，300 s 约 55 MB；WebM 约 7–9 MB）。
 
-**它只负责把声音留下来，不替你转写、不替你下结论。** 转写交给下游（RealVoice / 任何 ASR）；fish-eye 的返回值里只有 `audioCapture.register.recordingId` 和文件路径。
+**它只负责把声音留下来，不替你转写、不替你下结论。** 转写交给下游（RealVoice / 任何 ASR）；fish-eye 的返回值里音频只在 `audioCapture` 里（`ok/mime/file/bytes/chunkCount/durationSec/start/stop/decode/trim/register` 等，其中 `decode.wav48/wav16` 是两条 WAV 的路径与时长，`register.recordingId` 只在开启了登记且成功时才有）。
 
 ---
 
@@ -253,13 +251,13 @@ python -m pip install rapidocr-onnxruntime
     "ranges": [{ "from": 0.3, "to": 39.8, "ended": false, "at": 1798808400100 }],
     "transcript": "[00:00–00:40] [0:02] 微光，古埃及都被做烂了 [0:04] 你为什么还做 …",
     "audioIds": [],
-    "endedAt": null,
-    "chats": [{ "s": 1798808400100, "t": "msg", "text": "看片时说的一句话", "at": 1798808410000 }]
+    "chats": [{ "s": 1798808400100, "text": "看片时说的一句话", "at": 1798808410000 }],
+    "endedAt": null
   }
 }
 ```
 
-（`chats` 只有接入对话时才出现；上面的数值仅为示意。）
+上面是**示意**，不是从真实库里抄的：`title` 取自网页 `document.title` 原样（所以带 `_哔哩哔哩_bilibili` 后缀）；`endedAt` 只在看过并标记完结时才写入，平时没有这个键；`chats` 只有接入对话时才出现，每条形如 `{ s, text, at }`（`s` 是场次的开片时刻，`t: "msg"` 只是 `watch-chat.jsonl` 流水行的字段）。
 
 **每批自动记什么**：`watch-frames.mjs` 每跑完一批、在返回前调用 `recordWatchBatch`，写入 `bv / title / from / to / ended` 和这一批的台词（带 `[mm:ss]` 时间码，单批截断 1200 字）。`--dm-only` 不记；资料库出任何错只在结果里留 `library.ok=false`，不影响画面。
 
@@ -271,9 +269,9 @@ python -m pip install rapidocr-onnxruntime
 | `recallWatchLibrary({query})` | 对话里自动召回：片名命中（整名 / 4 字 / 3 字片段分级）→ 给出这一部的摘要 + 看时说过的话 + 台词片段；片名没对上但某句台词或当时说过的话对上了 → 返回带 `[mm:ss]` 的原话证据；只是「上次看的那个」这种模糊说法 → 列最近看过的 3 部。没命中返回空串。 |
 | `searchWatchLines({query})` | 台词行 + 聊天原话的二元组打分检索，跨片找原话。 |
 | `watchLibraryTool({action})` | `list` 最近 8 部；`search` 按片名/标签找；`open` 展开一部（含每一场说的话）；`find` 找原话；`forget` 删掉某一部记下的看片聊天（时段和台词保留）。 |
-| `watchSessionStart / watchChatRecord / finalizeWatchSession / watchIncomingRecord / watchPendingIncoming` | 接入对话时的「看片场次」：从开片到关窗期间对方说的话记进 `chats`；关窗后还有 **3 分钟余温期**（很多人是关了窗才回头说感想），超过就不收；每次开片一个场次标记 `s`，同一部片看两次分成两场。`watch-pending` 记下对方说了但还没回的话，下一批画面头部会再顶出来提醒。 |
+| `watchSessionStart / watchChatRecord / finalizeWatchSession / watchIncomingRecord / watchPendingIncoming` | 接入对话时的「看片场次」：从开片到关窗期间对方说的话记进 `chats`；关窗后还有 **3 分钟余温期**（很多人是关了窗才回头说感想），超过就不收；每次开片一个场次标记 `s`，同一部片看两次分成两场。`watchIncomingRecord` 记下说了但还没回的话，`watchPendingIncoming` 把它们作为待回执数组取出来。**本仓库只提供这两个函数，不会自己把待回执顶到下一批画面头部**——这一步要由宿主的工具返回拼进去。 |
 | `closeoutBlock({bv})` | 关窗/播完时给的收尾骨架：只递空格式，不替谁写感想。 |
-| `backfillWatchProgress()` | 一次性回填：把旧的 `watch-progress.json`（看到哪）并进资料库，不覆盖已有条目。 |
+| `backfillWatchLibrary({progressFile, file})` | 一次性回填：把旧的 `watch-progress.json`（看到哪）并进资料库，不覆盖已有条目；`file` 不给就用资料库默认位置。 |
 
 **开关与边界**：
 
@@ -302,7 +300,7 @@ node scripts/test-watch-library.mjs   # OK: watch-library 5/5
 
 它验证：记两批 → 时段/台词/音频 id 写入；前情只来自已记内容；整名/模糊/原话召回；看片场次 + 关窗后 3 分钟余温（4 分钟不收）；`forget` 可删、开关文件可关。
 
-**接入自己的宿主**：`watch-frames.mjs` 只在收尾调用 `recordWatchBatch` 与 `watchRecap`，其余函数是纯函数式的导出，不依赖 DSH；要让「说话」也进库，由宿主的收消息处调 `watchSessionStart` / `watchChatRecord` / `watchIncomingRecord`，关窗时调 `finalizeWatchSession`。
+**接入自己的宿主**：`watch-frames.mjs` 只在收尾调用 `watchRecap` 与 `recordWatchBatch`；资料库的其余导出也是独立函数（不少会读文件或写文件，不是纯函数），不依赖 DSH；要让「说话」也进库，由宿主的收消息处调 `watchSessionStart` / `watchChatRecord` / `watchIncomingRecord`，关窗时调 `finalizeWatchSession`。**本仓库不注册 `watch_frames`、`watch_library` 这些 DSH 工具**：`index.js` 只提供 `/fish-eye/api/tuning` 与 `/fish-eye/api/rush` 两个调参接口，`watchLibraryTool` 只是给宿主接线用的函数（它返回文本里的 `watch_library(action=…)` 是给宿主工具名的提示）。
 
 ---
 
@@ -321,7 +319,7 @@ node scripts/test-watch-library.mjs   # OK: watch-library 5/5
 ~/.dsh/see-now/watch-tuning.json
 ```
 
-抓帧脚本启动时读这个文件当默认值（14 个键都认；命令行显式给了就用命令行的）。**这三处读写的都是同一个文件**，改哪一处都一样，写在 `src/tuning.mjs` 里，别在别处另存一份。想换位置设 `FISH_EYE_TUNING`。
+抓帧脚本启动时读这个文件当默认值（14 个键都认；命令行显式给了就用命令行的）。**设置页、抓帧脚本读写的都是同一个文件**（如果第三方的播放器调参面板也写这份文件，改哪边都一样），路径和范围写在 `src/tuning.mjs` 里，别在别处另存一份。想换位置设 `FISH_EYE_TUNING`（老名字 `FISH_EYE_TUNING_FILE` 也认）。
 
 > 插件部分只管调参数和设置页；抓帧、字幕、声音、资料库都在 `src/` 里，不装 DSH 也能单独跑。
 
@@ -353,21 +351,24 @@ node scripts/test-watch-library.mjs   # OK: watch-library 5/5
 | `--sub-min-gap` | 0.5 秒 | 两次送 OCR 的最短间隔 |
 | `--sub-conf` | 0.8 | OCR 置信度低于此丢弃（灰度反色后低分多半是真字，0.9 会把繁体一并丢光） |
 | `--keep-strips` | 0 | 设 1 保留 OCR 用过的字幕条 |
+| `--rush` | 0（关） | **狂暴模式**：`--rush 1`、设置页的狂暴开关、参数文件里 `"rushArmed": true` 三者等价，只对下一批生效、跑完自动关。开启时临时覆盖：`fastMinGap 0.2`、`strongGap 0.1`、`minGap 0.2`、`maxGrids 0`（不限张数）、`th 8`、`bgMove 0`；强制快剪，九格每格短边降到 180（16:9 整图 960×540），累计字节闸从 2.6 MB 放到 40 MB。返回值带 `rush: true`。平时上面写的 243 px / 2.6 MB / 20 张都按非狂暴档算 |
+
+命令行里的时间量（`--scan`、`--min-gap`、`--fast-min-gap`、`--fast-scan`、`--fast-hold`、`--force-gap`、`--strong-gap`、`--hard-min`）和参数文件一样，单位都是**秒**。
 
 ### 实测：一批里到底留了多少
 
-`tests/baselines/` 里 7 份真实抓帧记录的汇总（2026-11-29 采，2026-12-11 重算）：
+`tests/baselines/` 目录下有 10 个 JSON，其中 **7 份是真实抓帧记录**（`T02-20261129*.json` 5 份、`T03-20261129-*.json` 2 份；另外 3 个是旧样本登记与空壳，不参与汇总）。7 份记录的汇总（2026-11-29 采，2026-12-11 重算）：
 
 | 指标 | 值 |
 |---|---|
 | 总扫描 / 总留帧 | 295 / 94 |
 | **留帧率** | **31.9%** |
 | 平均每张宫格装了几帧 | **6.27**（九格常装不满） |
-| 平均每张宫格体积 | **121 KB** |
+| 平均每张宫格体积 | **123,685 字节（≈124 KB）** |
 
-留帧率三成出头——扫过的画面里**七成被判「没变化」直接丢掉**，这就是「按变化留帧」省下来的那部分。宫格平均只装 6.3 帧，因为一批常常看不完整，剩下的进 `pending.json` 等下一批接着填。
+留帧率三成出头——扫过的画面里**七成被判「没变化」直接丢掉**，这就是「按变化留帧」省下来的那部分。宫格平均只装 6.3 帧，因为一批常常看不完整，剩下的进 `pending.json` 等下一批接着填。（全文同口径：KB 按十进制 1,000 字节算。）
 
-2027-01-01 的新实测同样在这个量级：40 秒批 27/91 = 29.7%，平均每张宫格 9 帧（三张全满）、约 182 KB；紧接着的 20 秒批 8/46 = 17.4%，下一批把上一批没装完的格子和 pending 一起续上。
+2027-01-01 的新实测：40 秒批 27/91 = 29.7%，平均每张宫格 9 帧（三张全满，无半张）、545,491 字节共 3 张 ≈ 182 KB。紧接着的 20 秒批 8/46 = 17.4%，这 8 帧只凑出 1 张 **8/9 的半张尾图**（`grid-…-210241-tail.jpg`，114,264 字节，`partial: true`）；同一批收尾时把这 8 格写进了 `<集号>/pending.json`（`parts` 8 项、`per: 9`），留给再下一批续满——这一批自己并没有用到上一批的 pending。
 
 ---
 
@@ -404,7 +405,7 @@ npm test
 
 **输出落在哪**：
 
-- 宫格图：`~/.cache/fish-eye/<集号>/grid-<集号>-<时间戳>-<序号>.jpg`，每格左上角烧着秒数；番剧的集号是 `ep` 号（如 `ep431777`），普通视频是 `BV` 号。同目录还有 `pending.json`（没凑满的格子）、`audio-*.webm` / `*.wav`（这一轮的声音）、`strips`（`--keep-strips 1` 时保留的 OCR 字幕条）。
+- 宫格图：`~/.cache/fish-eye/<集号>/grid-<BV或ep>-<YYYYMMDD>-<HHMMSS>-<三位序号>.jpg`，例如 `grid-BV1Mx2azBEcV-20270101-205840-010.jpg`；收尾的半张/满张叫 `grid-<集号>-<YYYYMMDD>-<HHMMSS>-tail.jpg`。时间是本机本地时间，每格左上角烧着秒数；番剧的集号是 `ep` 号（如 `ep431777`），普通视频是 `BV` 号。同目录还有 `pending.json`（没凑满的格子，下次续填）、`audio-<起>-<止>-<毫秒时间戳>.webm` 及 `-48k-stereo.wav` / `-16k-mono.wav`（这一轮的声音）。**没有 `strips` 子目录**：OCR 字幕条直接放在集号目录下，文件名形如 `sub-<集号>-<秒数×10取整>-<毫秒时间戳>.png`，默认（`--keep-strips 0`）OCR 跑完就删，`--keep-strips 1` 才保留。
 - 资料库：`~/.dsh/see-now/watch-library.json`；旧的进度：`~/.dsh/see-now/watch-progress.json`；纯文本观看记录：`~/.dsh/see-now/watch-note.md`。
 - 命令行 JSON 的常用字段：`ok / bv / title / from / to / ended / scanned / kept / grids[{file,w,h,cols,rows,times,bytes,partial}] / subtitles[{t,text,conf}] / subAudit / ocr* / audioCapture / library / recap / note`。
 
@@ -414,7 +415,7 @@ npm test
 
 **① 传输有上限，超了会静默丢图。** 一段 19~22 张 1280×720 JPEG，base64 之后约 7 MB，超过某些 MCP 单条消息的上限时图片被丢掉而 `ok` 还是 `true`——上层完全看不出问题。压到 12 张、JPEG quality 0.85，约 3 MB 就安全了。**这个值要按你的宿主上限重新定，不是通用常量。**
 
-**② 字幕轨可能是错的。** 见上面「字幕轨校验」；被拦下时会退到 OCR，OCR 认不到就只剩画面。
+**② 字幕可能认错、认不到。** 本仓库的字幕只来自画面 OCR：低分噪声会被门槛挡掉，认错字仍会发生，顶部/竖排字幕不在采样带里就认不出来；OCR 认不到或没装时 `subtitles` 为空、只剩画面。（`subtitle-guard.js` 校验的是平台字幕轨，本脚本不拉接口、用不到它。）
 
 **③ 字幕错了要让它知道。** 把这类话放进**工具返回的那段文本**里，别写进系统提示词——系统提示词全局生效、每轮都在付钱，而这个问题只在看片时出现：
 
@@ -425,10 +426,10 @@ npm test
 ## 已知问题（没打算修）
 
 1. **固定机位的长镜头会被误判成换镜头**：路过一辆车就算切换，拼出来几张几乎一样。治法是阈值提到 28 以上，或者只看画面中心区域。
-2. **每批覆盖不满 5 分钟**：快片按九格约 27 秒一批，5 分钟需要 11 张以上，先撞 `max-grids`（出厂 20）或体积闸（约 2.6 MB），哪个先到算哪个；两头上限夹着。新实测 40 秒片出了 3 张，正是体积/张数之前的自然节奏。
+2. **每批覆盖不满 5 分钟**：普通档先撞 `max-grids`（默认 20）或体积闸（约 2.6 MB），哪个先到算哪个；`--seconds` 的 300 秒只是时间上限。2027-01-01 实测 40 秒批自然出了 3 张就收尾（545,491 字节、27 帧），没有撞到 20 张也没到 2.6 MB——一批能覆盖多久随片子和节奏变，没有固定秒数。
 3. **音量信号采到了但没用于决策**，只记在返回值里。
 4. **OCR 锁位假设字幕在画面下方的一条带里**；竖排、顶部注释、字幕位置跳动的片子需要关掉锁或自己裁条。
-5. **跨机不保证**：B站 页面结构、字幕接口、播放器改版都可能让抓帧/接口字幕失效；资料库格式是纯 JSON，改了字段用 `watch-library-cli` 还能读旧的。
+5. **跨机不保证**：B站 页面结构、播放器改版都可能让抓帧/字幕 OCR 失效；资料库格式是纯 JSON，改了字段用 `watch-library-cli` 还能读旧的。
 6. 分段续播（14 分钟）和一批 5 分钟撞在一起的情况，实测过一次能活，但样本很少。
 
 ---
@@ -455,22 +456,24 @@ src/
   watch-library.js      记忆插槽：资料库读写、前情、召回、跨片找原话、场次聊天、检索工具函数
   player-guard.mjs      播放窗守护：置顶、被跳走拉回、播完关窗、分段续播（Windows）
   subtitle-guard.js     字幕轨校验：覆盖率 / 密度 / 断层，纯函数
-  tuning.mjs            陪看参数文件（设置页 / 播放器面板 / 脚本默认值共用的那一份）
+  tuning.mjs            陪看参数文件（设置页 / 脚本默认值共用的那一份；第三方面板写同一文件也认）
   replay.mjs            调试：把播放页倒回某一秒
 scripts/
   ocr-subtitles.py      字幕条 OCR 子进程：RapidOCR 单行识别、多行切行、低分放大重试
   watch-library-cli.mjs 记忆插槽命令行：list / search / open / find / forget / recall / recap
   test-watch-library.mjs 记忆插槽自测（临时目录，5 组断言）
-  ocr-ab-test.py、ocr-binarize-ab.py、ocr-white-ab.py、test-tuning.mjs   调参/OCR 对照用的实验脚本
-index.js                DSH bundle 入口：注册「陪看」分区和 /fish-eye/api/*
-client.js               设置页 UI（14 个参数 + 狂暴开关）
+  ocr-ab-test.py、ocr-binarize-ab.py、ocr-white-ab.py、test-tuning.mjs   调参/OCR 对照用的实验脚本（前三个是 2026-11-29 的一次性诊断，不是测试套件）
+index.js                DSH bundle 宿主入口：注册 /fish-eye/api/tuning 与 /fish-eye/api/rush（读写参数、狂暴开关），不注册工具
+client.js               设置页 UI：注册「陪看」分区，14 个参数分四组 + 狂暴开关
 cordis.patch.yml        DSH profile patch
 docs/
   token-cost.md         token 账的完整推算
-  DETAIL.md             实现细节补遗
+  DETAIL.md             插件与参数说明（14 个参数、狂暴模式、限制）
   images/               README 里的对照图与 2027-01-01 实测宫格
 tests/
-  baselines/            7 份真实抓帧记录（统计用）
+  baselines/            7 份真实抓帧记录（统计用）+ 旧样本登记与空壳共 3 个 JSON
+  samples.md            测试样本登记表
+  run-sample.mjs        跑固定样本并存档
 ```
 
 命令行参数、tuning 键、环境变量是三套不同的东西：**参数**只管这一次运行，**tuning** 是面板/设置页/脚本共用的持久默认值，**环境变量**管路径、端口、开关这类外壳行为。
@@ -481,15 +484,16 @@ tests/
 |---|---|---|
 | `FISH_EYE_CDP_PORT` | 9333 | 浏览器调试端口 |
 | `FISH_EYE_FRAME_DIR` | `~/.cache/fish-eye` | 宫格、pending、音频文件落盘位置 |
-| `FISH_EYE_WATCH_LOG` | `<FRAME_DIR>/guard.log` | 守护脚本日志 |
+| `FISH_EYE_WATCH_LOG` | `~/.cache/fish-eye/guard.log` | 抓帧与守护脚本的日志（固定在 home 下，不跟 `FISH_EYE_FRAME_DIR` 走） |
 | `FISH_EYE_WATCH_HEARTBEAT` | `<FRAME_DIR>/.watching` | 正在看的标记文件 |
 | `FISH_EYE_TUNING` | `~/.dsh/see-now/watch-tuning.json` | 参数文件；也决定狂暴开关文件的位置 |
-| `FISH_EYE_EDGE_PROFILE` | `<FRAME_DIR>/edge-profile` | 守护关窗时按这个 profile 名杀进程 |
+| `FISH_EYE_TUNING_FILE` | 未设时同上 | `FISH_EYE_TUNING` 的旧名字别名；两个都设时 `FISH_EYE_TUNING` 优先 |
+| `FISH_EYE_EDGE_PROFILE` | `~/.cache/fish-eye/edge-profile` | 守护关窗时按这个 profile 名杀进程（固定在 home 下，不跟 `FISH_EYE_FRAME_DIR` 走） |
 | `FISH_EYE_REGION_FILE` | 空 | 设了才把播放器的屏幕矩形写出去（给按矩形截图的工具有个准框） |
 | `FISH_EYE_SEGMENT_MS` | 840000 | 单段最长多久硬性停一次再续播 |
 | `FISH_EYE_CLOSE_AFTER_MS` | 35000 | 播完多久关窗 |
 | `FISH_EYE_CLOSE_AFTER_PAUSED_MS` | 600000 | 一直暂停多久关窗 |
-| `FISH_EYE_MAX_BYTES` | 2600000 | 单批宫格累计字节上限 |
+| `FISH_EYE_MAX_BYTES` | 2600000 | 单批宫格累计字节上限；**狂暴模式（`--rush` / `rushArmed`）下忽略它，固定 40 MB** |
 | `FISH_EYE_PYTHON` | `python` | OCR 子进程用的解释器 |
 | `FISH_EYE_AUDIO_CAPTURE` | 1（开） | 0 = 不录声音 |
 | `FISH_EYE_AUDIO_REGISTER` | 1（登记） | 0 = 只落文件，不写 RealVoice 录音库 |

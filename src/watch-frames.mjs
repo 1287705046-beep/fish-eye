@@ -8,9 +8,8 @@
 // 4) 跑满 seconds（默认 300）、攒满 max-grids 或播完就收尾，返回每张图的路径和每格的秒数。
 //
 // 宫格按内容自适应（--adapt 1，默认开）：
-//   快剪（变化量中位数 ≥ 35）用 3×2 六格 1920×720；其余用 2×2 四格 1280×720。
-//   1920×720 长边不缩、每格仍是 640×360，宿主那头也不用二次缩放；
-//   1920×1080 的九宫格会被缩放器缩掉一成，作画细节掉一档，所以没上九格。
+//   出厂 --nine 1：慢档和快剪两档都是 3×3 九格（每格短边 243，长边按片源宽高比）。
+//   只有 --nine 0 才回到旧的两档：快剪用 3×2 六格 1920×720；其余用 2×2 四格 1280×720。
 //   判据用「最近 6 跳的中位数」而不是「超阈值的次数」——快剪和慢片里都常有大量单点尖峰，
 //   按次数判会把慢片误判成快剪（实测慢片 30% 的跳都 >35，中位只有 19）。带迟滞，不会来回翻。
 //
@@ -27,13 +26,15 @@
 //          FISH_EYE_AUDIO_CAPTURE（默认 1；=0 关掉页内直采）、FISH_EYE_AUDIO_REGISTER（默认 1；=0 只落文件不登记 RealVoice）、
 //          FISH_EYE_FFMPEG、REALVOICE_RECORDINGS（音频解码/登记路径，见 watch-audio.mjs）
 //
-// th / scan / force-gap / max-grids 不给就用参数文件里的值 —— 那正是设置页「陪看」调的四个数。
+// 节奏与判据参数（th / scan / force-gap / max-grids / min-gap / fast-* / cut-spike / ham-same /
+// strong-gap / max-skip / hard-min / bg-move）不给就用参数文件里的值 —— 那正是设置页「陪看」调的 14 个数。
+// 命令行与参数文件统一用「秒」；脚本内部再换算成毫秒。
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
-import { readTuning } from './tuning.mjs';
+import { readTuning, TUNING_FILE } from './tuning.mjs';
 import { audioEnv, decodeCapturedAudio, registerRealVoice, trimWavSilence } from './watch-audio.mjs';
 import { recordWatchBatch, watchRecap, loadWatchLibrary } from './watch-library.js';
 
@@ -44,8 +45,9 @@ const TUNING = readTuning();
 // 参数文件里 rushArmed = true 时，这一次把所有闸门一起放开；跑完立刻落回 false ——
 // 「播一次就自动关」靠这一条实现，不需要谁去点第二次。
 // 开关由播放器面板和设置页两边写同一个文件（~/.dsh/see-now/watch-tuning.json）。
-const RUSH_FILE = process.env.FISH_EYE_TUNING
-  || path.join(os.homedir(), '.dsh', 'see-now', 'watch-tuning.json');
+// 用 tuning.mjs 解析出来的同一个路径（认 FISH_EYE_TUNING，也认旧名 FISH_EYE_TUNING_FILE）；
+// 以前这里自己再算一遍、只认新名字，设了旧名时参数读的是一个文件、狂暴开关读写的却是另一个。
+const RUSH_FILE = TUNING_FILE;
 function rushArmedOnDisk() {
   try {
     const raw = JSON.parse(fs.readFileSync(RUSH_FILE, 'utf8'));
@@ -106,7 +108,7 @@ function arg(name, dflt) {
 }
 
 const seconds = Math.max(10, Math.min(900, Number(arg('seconds', 300)) || 300));
-// 下面四项的默认值来自参数文件（设置页「陪看」分区 / 播放器左侧面板改的就是它）。
+// 下面四项的默认值来自参数文件（设置页「陪看」分区写的就是它）。
 // 命令行显式给了就用命令行的 —— 脚本永远听调用方的。
 const th = Math.max(1, Math.min(120, Number(arg('th', TUNING.th)) || TUNING.th));          // 变化阈值（亮度平均绝对差 0-255）
 const scanSec = Math.max(0.2, Math.min(3, Number(arg('scan', TUNING.scan)) || TUNING.scan)); // 扫描间隔
@@ -167,21 +169,24 @@ const BG_MOVE = Math.max(0, Math.min(50, Number.isFinite(bgMoveArg) ? bgMoveArg 
 //   ham-same     「同一张图」的结构距离上限：与上一张留住的帧 dHash 距离 < 它就当同一张，删。
 //                这一条把「刚留过、所以别留」从**时间**换成了**内容**——时间只是近似。
 //   max-skip     空档上限：连续跳这么多张之后，下一张硬留（但结构没变的不硬留）。
-//   strong-gap   切镜的冷却（毫秒）：再强也不许无限连拍。
-//   hard-min     空档上限硬留时，距上次留帧的最小墙钟间隔（毫秒）。
-// 2026-11-28（）：这几项以前写死成命令行默认值，设置页/播放器面板上调不到 ——
+//   strong-gap   切镜的冷却（秒）：再强也不许无限连拍。
+//   hard-min     空档上限硬留时，距上次留帧的最小墙钟间隔（秒）。
+// 2026-11-28：这几项以前写死成命令行默认值，设置页/播放器面板上调不到 ——
 // 「设置」只覆盖了一半参数，等于调了也不一定有效。现在全部从参数文件取，命令行仍然优先。
 // 单位：参数文件里 strongGap / hardMin 用「秒」（面板上好填），脚本内部用毫秒。
 const cutSpikeArg = Number(arg('cut-spike', TUNING.cutSpike));
 const CUT_SPIKE = Math.max(1.2, Math.min(10, Number.isFinite(cutSpikeArg) ? cutSpikeArg : TUNING.cutSpike));
 const hamSameArg = Number(arg('ham-same', TUNING.hamSame));
 const HAM_SAME = Math.max(0, Math.min(40, Number.isFinite(hamSameArg) ? hamSameArg : TUNING.hamSame));
-const strongGapArg = Number(arg('strong-gap', TUNING.strongGap * 1000));
-const STRONG_GAP = Math.max(0, Math.min(2000, Number.isFinite(strongGapArg) ? strongGapArg : TUNING.strongGap * 1000));
+// 2027-01-01 修：命令行以前按毫秒读（默认值却是 TUNING.strongGap * 1000），和参数文件/文档的「秒」不一致，
+// 照文档写 --strong-gap 0.25 会被夹成几乎为 0。现在三处统一按秒，内部再 ×1000。
+const strongGapArg = Number(arg('strong-gap', TUNING.strongGap));
+const STRONG_GAP = Math.max(0, Math.min(2, Number.isFinite(strongGapArg) ? strongGapArg : TUNING.strongGap)) * 1000;
 const maxSkipArg = Number(arg('max-skip', TUNING.maxSkip));
 const MAX_SKIP = Math.max(1, Math.min(20, Number.isFinite(maxSkipArg) ? maxSkipArg : TUNING.maxSkip));
-const hardMinArg = Number(arg('hard-min', TUNING.hardMin * 1000));
-const HARD_MIN = Math.max(0, Math.min(10000, Number.isFinite(hardMinArg) ? hardMinArg : TUNING.hardMin * 1000));
+// 同上：--hard-min 按秒（与 TUNING_RANGE.hardMin 的 0~10 对齐），内部用毫秒。
+const hardMinArg = Number(arg('hard-min', TUNING.hardMin));
+const HARD_MIN = Math.max(0, Math.min(10, Number.isFinite(hardMinArg) ? hardMinArg : TUNING.hardMin)) * 1000;
 // 2026-11-28 加：快剪不是「批次中位超过阈值」才进，而是**切镜当场触发、保持一小段**。
 // 见 state.tick 里 hot 那段注释（实测 03:44 大旋转时还在慢档）。
 const fastHoldArg = Number(arg('fast-hold', TUNING.fastHold));
@@ -380,7 +385,7 @@ const OCR_SCRIPT = path.join(REPO_ROOT, 'scripts', 'ocr-subtitles.py');
  *
  * 串行跑：RapidOCR 在 CPU 上约 3.5 秒/张。实测开 4 个并发反而更慢（114s vs 93s），
  * 因为每个进程都要加载一次模型、又抢同一批 CPU。所以老实用一个进程。
- * 代价是慢：5 分钟一批大约多花 1.5~3 分钟。所以只对「接口拿不到字幕」的片子跑。
+ * 代价是慢：5 分钟一批大约多花 1.5~3 分钟。只要没关 --sub-ocr、又快照到了字幕条，就会跑。
  * 任何失败都返回空数组，绝不抛——没有 OCR 也要能看片。
  */
 async function ocrStrips(items) {
@@ -2556,7 +2561,7 @@ async function finishAudioCapture(c, dir, result) {
   c.close();
 
   // ── 字幕条 → 文本（RapidOCR，一次性批量）────────────────────────────────
-  // 只有「接口拿不到字幕」的片子才会走到这儿；能拿到就直接用接口的文本，一分钱不花。
+  // 字幕由这里本地 OCR 认（不拉字幕接口）；装没装 RapidOCR 决定了这一步有没有结果。
   if (SUB_OCR && stripFiles.length) {
     const ocrStart = Date.now();
     const rest = stripFiles.filter((x) => !earlyOcr.has(x.file)).sort((a, b) => a.t - b.t);

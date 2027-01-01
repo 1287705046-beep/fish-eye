@@ -37,7 +37,7 @@ const MAX_FAILS = 5;
 const CLOSE_AFTER_ENDED_MS = Number(process.env.FISH_EYE_CLOSE_AFTER_MS) > 0
   ? Number(process.env.FISH_EYE_CLOSE_AFTER_MS)
   : 35_000;
-// 一直暂停着（不是播完）也关：她多半是丢下去干别的了，别让窗和浮窗一直占着
+// 一直暂停着（不是播完）也关：多半是人切去干别的了，别让窗和浮窗一直占着
 const CLOSE_AFTER_PAUSED_MS = Number(process.env.FISH_EYE_CLOSE_AFTER_PAUSED_MS) > 0
   ? Number(process.env.FISH_EYE_CLOSE_AFTER_PAUSED_MS)
   : 600_000;
@@ -188,7 +188,7 @@ async function syncRegion(cdp) {
     region.w = Math.round(region.w * dpr);
     region.h = Math.round(region.h * dpr);
   }
-  // 太小的框（还没出画面 / 广告层）先不写，免得把她的眼框成一条缝
+  // 太小的框（还没出画面 / 广告层）先不写，免得把取景框成一条缝
   if (region.w < 480 || region.h < 270) return false;
   const prev = (() => {
     try { return JSON.parse(fs.readFileSync(REGION_FILE, 'utf8')); } catch { return null; }
@@ -225,7 +225,7 @@ const INJECT = `(() => {
         + 'text-align:center;pointer-events:none;letter-spacing:.5px';
       document.body.appendChild(box);
     }
-    // 横幅要落在**画面里**：她那只眼只框 video 那一块（见 D），页面顶部的字她看不见
+    // 横幅要落在**画面里**：取景只框 video 那一块（见 D），写在页面顶部的字看不见
     const r = v.getBoundingClientRect();
     box.style.top = Math.max(0, Math.round(r.top)) + 'px';
     box.style.display = 'block';
@@ -240,8 +240,8 @@ const INJECT = `(() => {
   setInterval(() => { if (v.ended) hide(); }, 1500);
 
   // 黑场标注（全黑多半是片子自己的转场）：
-  // 全黑的帧多半是片子自己的转场，不是没抓到。直接在她看的画面里写一句，
-  // 她就知道这一段黑是有意的。B站 的 video 带 crossOrigin=anonymous，能读像素。
+  // 全黑的帧多半是片子自己的转场，不是没抓到。直接在画面里写一句，
+  // 让人知道这一段黑是有意的。B站 的 video 带 crossOrigin=anonymous，能读像素。
   const cv = document.createElement('canvas');
   cv.width = 32; cv.height = 18;
   const cx = cv.getContext('2d', { willReadFrequently: true });
@@ -372,7 +372,7 @@ async function main() {
           t.style.cssText = 'position:fixed;left:0;right:0;z-index:2147483645;padding:9px;'
             + 'background:rgba(10,10,10,.88);color:#9fe3ff;font:16px system-ui,"Microsoft YaHei";'
             + 'text-align:center;pointer-events:none';
-          // 必须落在**画面里**：她那只眼只框 video 那一块，写页面顶部她看不见
+          // 必须落在**画面里**：取景只框 video 那一块，写在页面顶部的字看不见
           t.style.top = Math.max(0, Math.round(r.top)) + 'px';
           document.body.appendChild(t);
           return 'ok';
@@ -409,7 +409,7 @@ async function main() {
         closePlayerWindow(`暂停了 ${Math.round(CLOSE_AFTER_PAUSED_MS / 60_000)} 分钟`);
       }
 
-      // C 置顶只管「正在看片」这一段：她切去刷网页时把它放下来，别老压着主人的窗口
+      // C 置顶只管「正在看片」这一段：切去刷网页时把它放下来，别老压着别的窗口
       if (onVideo && !topmostOn) {
         if (setTopmost(true)) topmostOn = true;
       } else if (!onVideo && topmostOn) {
@@ -417,7 +417,7 @@ async function main() {
         topmostOn = false;
       }
       // B 导航守卫：掉到非 /video/ 页（首页/推荐流/搜索）就拉回来。
-      // **只在「上一轮还在播」时拉**：播完之后她自己点去别处是正常动作，不该被拽回来。
+      // **只在「上一轮还在播」时拉**：播完之后人点去别处是正常动作，不该被拽回来。
       if (!tag) {
         if (lastSaved.bv && lastSaved.playing) {
           const back = navUrlFor(lastSaved.bv, lastSaved.time);
@@ -429,7 +429,7 @@ async function main() {
           log(`回来之后：注入 ${injected}`);
         }
       } else {
-        // 换到另一条 BV = 她在换片，跟着走（重置进度记录）
+        // 换到另一条 BV = 人在换片，跟着走（重置进度记录）
         if (lastSaved.bv !== tag[1]) {
           lastSaved = { bv: tag[1], time: 0, playing: Boolean(st.playing) };
           log(`当前片：${tag[1]}`);

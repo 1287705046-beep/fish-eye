@@ -1,15 +1,14 @@
-// 陪看参数：一个文件，三处读写。
+// 陪看参数：一个文件，设置页、抓帧脚本（以及任何接入这份约定的调参面板）共用。
 //
 //   · 设置页（DSH 插件「陪看」分区）
-//   · 播放器左侧那块面板（surfcore 的 bili-player-guard 注入，见 bili-eye-tuning.mjs）
 //   · 抓帧脚本启动时的默认值（watch-frames）
 //
-// 改哪一处都一样 —— 三个地方读写的都是下面这个文件。
+// 改哪一处都一样 —— 读写的是同一个文件。
 // 命令行的显式参数永远优先：脚本先取 tuning，再被 argv 覆盖。
 //
-// 2026-11-28（狗修金）：面板和设置页的描述重写了一遍，每个数都说清「改大改小会怎样」，
-// 并且把 B 版那几个判据（cutSpike / hamSame / maxSkip / hardMin / strongGap / fastHold）
-// 也搬进来 —— 以前它们写死在脚本里，面板上调不到，等于设置只覆盖了一半。
+// 2026-11-28：面板和设置页的描述重写了一遍，每个数都说清「改大改小会怎样」，
+// 并且把几个判据（cutSpike / hamSame / maxSkip / hardMin / strongGap / fastHold）
+// 也搬进来 —— 以前它们写死在脚本里，调参面板改不到，等于设置只覆盖了一半。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

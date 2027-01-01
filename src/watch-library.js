@@ -51,8 +51,8 @@ export const WATCH_CHAT_OFF_FILE = process.env.FISH_EYE_CHAT_OFF_FILE || path.jo
 const CHAT_STALE_MS = 20 * 60 * 1000;     // 20 分钟没再抓画面 = 窗口已没了（自动关/中断），不再抓
 const CHAT_MAX_MS = 8 * 3600 * 1000;      // 单次最长只抓 8 小时
 const CHAT_MAX_LINES = 2500;
-// 2026-12-31 作者：「对方不是关掉之前回复，而是关了之后才发表感想」；「15 分钟太长，3 分钟差不多，对方发消息很快」。
-// 关窗后这段时间内对方再发出去的话，仍归到刚关的那一场（attachChats 的 s 用开片时刻，open 里照样分场显示）。
+// 2026-12-31 定：很多话是关窗之后才说的，而 15 分钟又太长，所以余温期取 3 分钟。
+// 关窗后这段时间内所说的话，仍归到刚关的那一场（attachChats 的 s 用开片时刻，open 里照样分场显示）。
 export const CHAT_TAIL_MS = 3 * 60 * 1000;
 
 function readChatLines(file = WATCH_CHAT_FILE) {
@@ -353,7 +353,7 @@ export function finalizeWatchSession({ key = '', bv = '', at = Date.now(), file 
       if (id && msgs.length) attachChats(id, msgs, open, file);
     }
     appendChatLine({ t: 'close', k: key, bv: id, at }, chatFile);
-    // 文件别无限涨：过大了只留最近 1200 行
+// 文件别无限涨：过大了只留最近 CHAT_MAX_LINES（2500）行
     try {
       if (fs.statSync(chatFile).size > 400 * 1024) {
         const keep = readChatLines(chatFile).slice(-CHAT_MAX_LINES);

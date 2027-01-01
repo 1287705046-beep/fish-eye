@@ -1,7 +1,7 @@
 /**
  * fish-eye · 浏览器半。
  *
- * 在设置页注册一个「陪看」分区，里面是四个滑块：抓取间隔、运动捕捉、兜底间隔、每批张数。
+ * 在设置页注册一个「陪看」分区：狂暴开关 + 14 个参数分四组（节奏 / 什么算变化 / 快剪 / 去重与兜底）。
  * 拖动即存（防抖 600ms），写的是宿主那份参数文件 —— 抓帧脚本启动时读它当默认值。
  */
 window.__ModuleLoader__.load({
@@ -19,10 +19,10 @@ window.__ModuleLoader__.load({
       fastHold: '快剪持续', cutSpike: '切镜判据', hamSame: '同图容忍',
       strongGap: '切镜冷却', maxSkip: '空档上限', hardMin: '空档最小间隔',
     };
-    // 分组：先调节奏（她看得多密），再调判据（什么算变化），最后是去重和兜底。
+    // 分组：先调节奏（看得多密），再调判据（什么算变化），最后是去重和兜底。
     // 以前是一排平铺，谁管谁看不出来；分完组一眼就知道该动哪一块。
     const SECTIONS = [
-      { title: '节奏', note: '一秒钟看几次、一张图装多久的画面 —— 直接决定她收到多少格、花多少 token。', keys: ['scan', 'forceGap', 'maxGrids'] },
+      { title: '节奏', note: '一秒钟看几次、一张图装多久的画面 —— 直接决定模型收到多少格、花多少 token。', keys: ['scan', 'forceGap', 'maxGrids'] },
       { title: '什么算「变化」', note: '这两个数决定哪一帧值得留。比的是画面**上半幅**，底部烧进去的字幕不参与。', keys: ['th', 'bgMove'] },
       { title: '快剪', note: '出现切镜或大变化时临时加密：先触发，再保持一小段，然后自动退回慢档。', keys: ['fastHold', 'fastScan', 'fastMinGap', 'minGap'] },
       { title: '去重与兜底', note: '删重复、留空档、别连拍 —— 调这几个数就是在「不漏」和「别重复」之间找平衡。', keys: ['cutSpike', 'strongGap', 'hamSame', 'maxSkip', 'hardMin'] },
@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
           const body = await response.json();
           if (!response.ok || !body?.ok) throw new Error(body?.error || `HTTP ${response.status}`);
           setRush(body);
-          setMessage(next ? '狂暴模式已开 · 她下一次抓帧按这个走，跑完自动关' : '狂暴模式已关');
+          setMessage(next ? '狂暴模式已开 · 下一批抓帧按这个走，跑完自动关' : '狂暴模式已关');
         } catch (e) {
           setError(`开关失败：${String(e?.message ?? e)}`);
         }
@@ -167,7 +167,7 @@ window.__ModuleLoader__.load({
               rush?.armed ? '下一次抓帧就按狂暴走' : '关着')),
           h('div', { style: { fontSize: '11.5px', lineHeight: 1.6, opacity: 0.6, marginTop: '6px' } },
             '把四道闸门一起放开、改成页面内连续取、格子缩到 540p：同样一段片子多抓好几倍画面，token 也跟着涨。',
-            '开完只对**下一次**抓帧生效，跑完自动关，不会留在开着。播放器左侧面板那个按钮和这里是同一个开关。'),
+            '开完只对**下一次**抓帧生效，跑完自动关，不会留在开着。'),
           rush?.lastAt
             ? h('div', { style: { fontSize: '11px', opacity: 0.5, marginTop: '4px' } },
               `上次跑完：${new Date(rush.lastAt).toLocaleString()}${rush.note ? ` · ${rush.note}` : ''}`)
@@ -175,8 +175,8 @@ window.__ModuleLoader__.load({
         h('div', { style: card() },
           h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '陪看参数'),
           h('div', { style: { fontSize: '12px', lineHeight: 1.65, opacity: 0.75 } },
-            '她看视频时抓帧的节奏和判据。拖动就存，下一批抓帧立刻按新值走 —— 不用等她正在看片，也不用重启。',
-            '播放器左侧那块面板和这里是同一份（那边只放了最常动的四个，两边改的是同一个文件）。'),
+            '看视频时抓帧的节奏和判据。拖动就存，下一批抓帧立刻按新值走 —— 不用等正在看片，也不用重启。',
+            '保存的是抓帧脚本启动时读的那份参数文件（src/tuning.mjs）。'),
           h('div', { style: { fontSize: '11.5px', opacity: 0.55, marginTop: '4px', wordBreak: 'break-all' } },
             `文件：${state.file || '—'}`)),
         SECTIONS.map((section) => h('div', { key: section.title, style: { marginTop: '18px' } },
