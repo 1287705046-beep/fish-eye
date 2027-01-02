@@ -390,10 +390,19 @@ const OCR_SCRIPT = path.join(REPO_ROOT, 'scripts', 'ocr-subtitles.py');
  */
 async function ocrStrips(items) {
   if (!items.length) return [];
+  // 2027-01-03：一条字幕可能带多张分行图（两行字幕）。逐行送 RapidOCR，再按原顺序拼回该条，
+  // 返回数组仍与 items 一一对应。整条只认一次的老路在两行压着白裙/花边时读残（实测 0 分或 0.5）。
+  const jobs = [];
+  const spans = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const lines = Array.isArray(items[i].parts) && items[i].parts.length > 1 ? items[i].parts : [items[i].file];
+    spans.push({ start: jobs.length, n: lines.length });
+    for (const f of lines) jobs.push({ t: items[i].t, file: f });
+  }
   const CHUNKS = 1;
-  const size = Math.ceil(items.length / CHUNKS);
+  const size = Math.ceil(jobs.length / CHUNKS);
   const parts = [];
-  for (let i = 0; i < items.length; i += size) parts.push(items.slice(i, i + size));
+  for (let i = 0; i < jobs.length; i += size) parts.push(jobs.slice(i, i + size));
 
   const runOne = (chunk) => new Promise((resolve) => {
     let settled = false;
@@ -426,7 +435,18 @@ async function ocrStrips(items) {
   });
 
   const results = await Promise.all(parts.map(runOne));
-  return results.flat();
+  const flat = results.flat();
+  const merged = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const sp = spans[i];
+    const rows = flat.slice(sp.start, sp.start + sp.n);
+    if (sp.n === 1) { merged.push(rows[0] || null); continue; }
+    const read = rows.filter((r) => r && String(r.text ?? '').trim());
+    const text = read.map((r) => String(r.text).trim()).join(' ');
+    const conf = read.length ? Math.min(...read.map((r) => Number(r.conf) || 0)) : 0;
+    merged.push({ t: items[i].t, text, conf, ms: rows.reduce((s, r) => s + (Number(r?.ms) || 0), 0) });
+  }
+  return merged;
 }
 
 // 每格 640×360：实测够看清画面和字幕，整图 2×2 = 1280×720（token 578/张，比 1920×1080 省 53%）。
@@ -634,6 +654,7 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     const rowRuns = new Uint16Array(c.height);   // 每行白字亮段的个数：文字笔画多段，亮色背景/花瓣只有 1~3 段
     const rowMin = new Int32Array(c.height); rowMin.fill(c.width);
     const rowMax = new Int32Array(c.height); rowMax.fill(-1);
+    const rowEdge = new Uint16Array(c.height);   // 每行「带黑描边的白像素」数（2027-01-03，认字行用）
     for (let i = 0, k = 0; i < px.length; i += 4, k += 1) {
       const r = px[i], g = px[i + 1], b = px[i + 2];
       const L = r * 0.299 + g * 0.587 + b * 0.114;
@@ -656,17 +677,64 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     diag.brightRatio = +ratio.toFixed(4);
     diag.canvas = [c.width, c.height];
     if (ratio < 0.004 || ratio > 0.45) { diag.reason = 'bright-ratio'; return null; }
-    // 找行带：每行既要有一些亮像素，也要自身像一行笔画（横向多段亮纹），再把连续的笔画行并成带。
+    // 2027-01-03：字幕是白字、外面一圈黑描边；花边/白裙是没有硬描边的灰白亮面。
+    // 给每个亮像素标「3px 内有没有近黑像素」。实测 BV1AT24zjEzK（663×316 画布）：
+    // 白裙/花边每行只有 0~14 个这种像素，字幕行 20~138 个——背景再亮也骗不过去。
+    {
+      const darkAt = (x, y) => { const j = (y * c.width + x) * 4; return px[j] < 90 && px[j + 1] < 90 && px[j + 2] < 90; };
+      for (let y = 0; y < c.height; y += 1) {
+        let n = 0;
+        for (let x = 0; x < c.width; x += 1) {
+          const j = (y * c.width + x) * 4;
+          if (!(px[j] > 200 && px[j + 1] > 200 && px[j + 2] > 200)) continue;
+          if ((x >= 2 && darkAt(x - 2, y)) || (x + 2 < c.width && darkAt(x + 2, y)) || (x >= 3 && darkAt(x - 3, y)) || (x + 3 < c.width && darkAt(x + 3, y))
+            || (y >= 2 && darkAt(x, y - 2)) || (y + 2 < c.height && darkAt(x, y + 2)) || (y >= 3 && darkAt(x, y - 3)) || (y + 3 < c.height && darkAt(x, y + 3))) n += 1;
+        }
+        rowEdge[y] = n;
+      }
+    }
+    // 找行带：每行既要有一些亮像素，也要自身像一行笔画（横向多段亮纹），再把连续的笔画行并成粗带。
     // 只用整条的平均段数不够：背景在上、字在下时，平均被长背景行拖到3.x，整条又高又脏。
     // 行级门槛先把这种背景行切开，让「危险」「炳久 趴下」这类亮背景对白也优先裁成正常字高的条。
     const rowMinHits = Math.max(2, Math.round(c.width * 0.003));
-    const bands = [];
+    const rough = [];
     let rs = -1;
     for (let y = 0; y <= c.height; y += 1) {
       const on = y < c.height && rowCount[y] >= rowMinHits && rowRuns[y] >= ROW_MIN_RUN;
       if (on && rs < 0) rs = y;
-      if (!on && rs >= 0) {
-        const y0 = rs, y1 = y - 1;
+      if (!on && rs >= 0) { rough.push([rs, y - 1]); rs = -1; }
+    }
+    // 2027-01-03：把被白裙/花边粘成一整块的字幕行按「黑描边」重新切开。
+    // BV1AT24zjEzK 开场 5.0s（480×602 竖屏，从 0 秒看起）：两行开场字幕压在白裙上，
+    // 粗带 72~315（bh244）从头连到尾，旧规则只把它当一个「字行」整块送 OCR → 0 分，开场两句全丢。
+    // 这里只在「粗带够高（≥2 倍最小字高）」时拆；拆出来的是每行字的字芯行（带 8px pad 再裁）。
+    const EDGE_MIN = Math.max(8, Math.round(c.width * 0.025));
+    const EDGE_GAP = Math.max(3, Math.round(EDGE_MIN / 5));
+    const cutByOutline = (a, b) => {
+      const runs = []; let s = -1;
+      for (let y = a; y <= b + 1; y += 1) {
+        const ok = y <= b && rowEdge[y] >= EDGE_MIN;
+        if (ok && s < 0) s = y;
+        if (!ok && s >= 0) { runs.push([s, y - 1]); s = -1; }
+      }
+      const merged = [];
+      for (const [p, q] of runs) {
+        if (merged.length && p - merged[merged.length - 1][1] <= EDGE_GAP) merged[merged.length - 1][1] = q;
+        else merged.push([p, q]);
+      }
+      // 一两行高的碎纹（背景边缘的黑线）不当字行。
+      return merged.filter(([p, q]) => q - p + 1 >= 6);
+    };
+    const bands = [];
+    for (const [ry0, ry1] of rough) {
+      const roughH = ry1 - ry0 + 1;
+      let cuts = [[ry0, ry1]];
+      if (roughH >= Math.max(8, Math.round(scale * H * MIN_GLYPH_H * 2))) {
+        const outlineRows = cutByOutline(ry0, ry1);
+        // 一条描边行都没找到（这片的字幕不是黑描边 / 全是浅描边）就原样保留，老路照走。
+        if (outlineRows.length >= 1) cuts = outlineRows;
+      }
+      for (const [y0, y1] of cuts) {
         let x0 = c.width, x1 = -1;
         for (let yy = y0; yy <= y1; yy += 1) {
           if (rowMax[yy] >= 0) {
@@ -674,35 +742,37 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
             if (rowMax[yy] > x1) x1 = rowMax[yy];
           }
         }
-        if (x1 >= x0) {
-          const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
-          const center = (x0 + x1) / 2 / c.width;
-          let runSum = 0, runMax = 0;
-          for (let yy = y0; yy <= y1; yy += 1) { runSum += rowRuns[yy]; if (rowRuns[yy] > runMax) runMax = rowRuns[yy]; }
-          // 2026-12-26：正片里花瓣/高光横扫底部时，旧规则只看「够亮、够宽、居中」，
-          // 会把一整块灰白亮面裁成假字幕（572×44 只有花瓣，OCR 必然空）并占掉 lastMask，
-          // 真正那句反而漏掉。真字幕是笔画：实测 2~10 个汉字平均每行 5.6~31 段、峰值 8~43；
-          // 花瓣/色块平均 1.8~2.7 段、峰值 3~5。这里要求「像文字的多段亮纹」才配当候选。
-          const avgRun = runSum / Math.max(1, bh);
-          // 一条字幕行：横向够长、纵向是字的厚度、中心不偏到一侧。
-          const minWide = state.subLock ? 0.10 : 0.16;   // 锁位后短片名/「为什么」这类短句也要收
-          const whyNot = [];
-          if (bw / c.width < minWide) whyNot.push('narrow');
-          if (bh < 2) whyNot.push('thin');
-          if (center < 0.20 || center > 0.80) whyNot.push('off-center');
-          if (avgRun < MIN_AVG_RUN) whyNot.push('avgRun');
-          if (runMax < 5) whyNot.push('runMax');
-          const glyphRel = bh / (scale * H);
-          if (glyphRel < MIN_GLYPH_H) whyNot.push('short-glyph');
-          diag.rawBands.push({
-            y0, y1, x0, x1, wPct: +(bw / c.width).toFixed(3), h: bh, center: +center.toFixed(3),
-            glyphRel: +glyphRel.toFixed(4), avgRun: +avgRun.toFixed(2), runMax, whyNot,
-          });
-          if (bw / c.width >= minWide && bh >= 2 && center >= 0.20 && center <= 0.80 && avgRun >= MIN_AVG_RUN && runMax >= 5 && glyphRel >= MIN_GLYPH_H) {
-            bands.push({ y0, y1, x0, x1, bh, center, avgRun, runSum });
-          }
+        if (x1 < x0) continue;
+        const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+        const center = (x0 + x1) / 2 / c.width;
+        let runSum = 0, runMax = 0, edgeSum = 0;
+        for (let yy = y0; yy <= y1; yy += 1) {
+          runSum += rowRuns[yy]; if (rowRuns[yy] > runMax) runMax = rowRuns[yy];
+          edgeSum += rowEdge[yy];
         }
-        rs = -1;
+        // 2026-12-26：正片里花瓣/高光横扫底部时，旧规则只看「够亮、够宽、居中」，
+        // 会把一整块灰白亮面裁成假字幕（572×44 只有花瓣，OCR 必然空）并占掉 lastMask，
+        // 真正那句反而漏掉。真字幕是笔画：实测 2~10 个汉字平均每行 5.6~31 段、峰值 8~43；
+        // 花瓣/色块平均 1.8~2.7 段、峰值 3~5。这里要求「像文字的多段亮纹」才配当候选。
+        const avgRun = runSum / Math.max(1, bh);
+        const edgeAvg = edgeSum / Math.max(1, bh);
+        // 一条字幕行：横向够长、纵向是字的厚度、中心不偏到一侧。
+        const minWide = state.subLock ? 0.10 : 0.16;   // 锁位后短片名/「为什么」这类短句也要收
+        const whyNot = [];
+        if (bw / c.width < minWide) whyNot.push('narrow');
+        if (bh < 2) whyNot.push('thin');
+        if (center < 0.20 || center > 0.80) whyNot.push('off-center');
+        if (avgRun < MIN_AVG_RUN) whyNot.push('avgRun');
+        if (runMax < 5) whyNot.push('runMax');
+        const glyphRel = bh / (scale * H);
+        if (glyphRel < MIN_GLYPH_H) whyNot.push('short-glyph');
+        diag.rawBands.push({
+          y0, y1, x0, x1, wPct: +(bw / c.width).toFixed(3), h: bh, center: +center.toFixed(3),
+          glyphRel: +glyphRel.toFixed(4), avgRun: +avgRun.toFixed(2), runMax, edgeAvg: +edgeAvg.toFixed(1), whyNot,
+        });
+        if (bw / c.width >= minWide && bh >= 2 && center >= 0.20 && center <= 0.80 && avgRun >= MIN_AVG_RUN && runMax >= 5 && glyphRel >= MIN_GLYPH_H) {
+          bands.push({ y0, y1, x0, x1, bh, center, avgRun, runSum, runMax, edgeAvg });
+        }
       }
     }
     if (!bands.length) { diag.reason = 'no-text-band'; return null; }
@@ -726,7 +796,15 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
       const sameColumn = Math.abs(b.center - centerRef) <= 0.12 && (b.x1 - b.x0) / c.width >= (state.subLock ? 0.10 : 0.16);
       // 两行台词的字重/段数通常相近；背景碎带只有约4段，不能借「换行」混进来。
       const inkEnough = b.avgRun >= Math.max(ROW_PAIR_MIN_RUN, anchorBand.avgRun * ROW_PAIR_RATIO);
-      return nearEnough && sameColumn && inkEnough;
+      // 2027-01-03：并成两行之前还要像「同一句字的另一行」——同字号、而且本身就是字（不是花边）。
+      // 实测 BV1AT24zjEzK（480×602 竖屏动漫人物）：人物白裙/花边也形成像文字的行带，
+      // 上带 h139 avgRun9.4、下带 h39 avgRun7.5，都过了旧的宽松配对，被并进 avgRun24 的字幕行，
+      // 最后整块 249px 的裙子+字幕一起送 OCR，整部 9 分钟采信 0 句。
+      // 真两行字幕是同一字体字号：行高相近（留 0.6~1.5 倍余量）。字行必须有黑描边证据（edgeAvg）；
+      // 不能用笔画段数比值来卡——一行字越短（「别让 Gemini」）段数天然越少，会被误杀。
+      const heightRatio = b.bh / Math.max(1, anchorBand.bh);
+      const likeSameLine = heightRatio >= 0.6 && heightRatio <= 1.5 && b.edgeAvg >= EDGE_MIN * 0.6;
+      return nearEnough && sameColumn && inkEnough && likeSameLine;
     };
     // 向上、向下都看：真两行字幕里可能上/下任一行笔画更密。每并入一行就重算中心与间距。
     for (let moved = true; moved;) {
@@ -792,7 +870,24 @@ const PAGE_HELPERS = (cols, perGrid, cellW, cellH, subGapMs, cfg) => `(() => {
     let sigBin = '';
     for (let i = 0; i < sigBytes.length; i += 1) sigBin += String.fromCharCode(sigBytes[i]);
     const inkSig = btoa(sigBin);
-    return { url: final.toDataURL('image/png'), t: +t.toFixed(1), w: final.width, h: final.height, rect, quality, inkSig };
+    // 2027-01-03：两行字幕不再把两行挤在一张图里交给 Python 去猜行界。
+    // BV1AT24zjEzK 从 0 秒看起，开场两行大字压在白裙花边上（5.0s 那条 663×252），
+    // ocr-subtitles.py 的投影分行在这种反色灰底上会整张连成一块 → OCR 0 分，开场两句全丢。
+    // 页面这边本来就知道每一行的行带（lo..hi），直接把每行单独裁一张交给 node 逐行认、再拼回一句。
+    const lines = [];
+    if (hi > lo) {
+      for (let k = lo; k <= hi; k += 1) {
+        const b = bands[k];
+        const lx = Math.max(0, b.x0 - pad), ly = Math.max(0, b.y0 - pad);
+        const lw = Math.min(c.width - lx, (b.x1 - b.x0 + 1) + pad * 2);
+        const lh = Math.min(c.height - ly, (b.y1 - b.y0 + 1) + pad * 2);
+        const lc = document.createElement('canvas');
+        lc.width = lw; lc.height = lh;
+        lc.getContext('2d').drawImage(c, lx, ly, lw, lh, 0, 0, lw, lh);
+        lines.push({ url: lc.toDataURL('image/png'), w: lw, h: lh });
+      }
+    }
+    return { url: final.toDataURL('image/png'), t: +t.toFixed(1), w: final.width, h: final.height, rect, quality, inkSig, ...(lines.length > 1 ? { lines } : {}) };
   };
 
   // ── 字幕独立采样（2026-11-29，选的 ③）──────────────────────────────
@@ -1825,9 +1920,22 @@ function recordWatchNote(r) {
 
 function saveStrip(dir, bv, strip) {
   try {
-    const file = path.join(dir, `sub-${bv}-${Math.round(strip.t * 10)}-${Date.now()}.png`);
-    fs.writeFileSync(file, Buffer.from(String(strip.url).split(',')[1], 'base64'));
-    return { t: strip.t, file, rect: strip.rect || null, w: strip.w || 0, h: strip.h || 0, altGroup: strip.altGroup || '', alternate: !!strip.alternate, quality: strip.quality || null, inkSig: strip.inkSig || '' };
+    const base = `sub-${bv}-${Math.round(strip.t * 10)}-${Date.now()}`;
+    const write = (url, suffix) => {
+      const f = path.join(dir, `${base}${suffix}.png`);
+      fs.writeFileSync(f, Buffer.from(String(url).split(',')[1], 'base64'));
+      return f;
+    };
+    const file = write(strip.url, '');
+    // 2027-01-03：两行字幕另存每行一张（-L1 / -L2…）。OCR 时逐行认再拼回一句；
+    // 两行挤一张的整条仍保留（画面/诊断用），只是不再拿它去赌 RapidOCR 能不能读两行。
+    const parts = [];
+    if (Array.isArray(strip.lines) && strip.lines.length > 1) {
+      for (let i = 0; i < strip.lines.length; i += 1) {
+        try { parts.push(write(strip.lines[i].url, `-L${i + 1}`)); } catch { /* 某一行写失败就退回整条 */ }
+      }
+    }
+    return { t: strip.t, file, ...(parts.length > 1 ? { parts } : {}), rect: strip.rect || null, w: strip.w || 0, h: strip.h || 0, altGroup: strip.altGroup || '', alternate: !!strip.alternate, quality: strip.quality || null, inkSig: strip.inkSig || '' };
   } catch (e) {
     log(`写字幕条失败：${e?.message ?? e}`);
     return null;
